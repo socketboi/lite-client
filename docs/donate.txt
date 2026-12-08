@@ -1,3 +1,0 @@
-Asset: Toncoin (TON)
-Network: TON mainnet
-Address: UQC2XrNE9q0FMa-zsCFok4HxwoYLY1CR36G4d2euQCKQFtqK

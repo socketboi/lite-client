@@ -15,7 +15,8 @@ The first public release. How the client got here, including what was tried and 
 
 ### Added
 
-- Toncoin donation address list for TON mainnet, pending the maintainer’s signature.
+- Toncoin donation address for TON mainnet in the project README.
+- Paid sponsor placement terms on the project home page.
 - The stock UCI profile assigns separate TCP and UDP listener ports, so native
   first-install validation accepts it without manual edits. The profile is
   checked with real OpenWrt UCI on MIPS and AArch64.

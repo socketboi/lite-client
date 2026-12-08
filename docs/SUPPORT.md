@@ -8,29 +8,19 @@ maintainer time.
 You can make a voluntary donation of any amount by transferring cryptocurrency
 directly to a project wallet.
 
-The first donation option is **Toncoin (TON) on TON mainnet**. The receiving
-address is recorded in [the donation address list](donate.txt). Wait for the
-project signature and verify it before sending funds.
+Copy the [Toncoin address from the project README](../README.md#donations).
+Use TON mainnet when sending Toncoin from a wallet or exchange.
 
-Each entry in the signed list gives the asset, network and receiving address.
-Use the listed asset and network when sending from a wallet or an exchange.
+## Paid sponsor placement
 
-## Verify a published address
+Paid placement in the [Sponsors section of the repository home page](../README.md#sponsors)
+starts at **$100 USD equivalent per month**, payable only in cryptocurrency.
+The listing goes live after the maintainer confirms payment and stays visible
+for the paid month.
 
-When donations open, the [official repository](https://github.com/socketboi/lite-client)
-will publish `docs/donate.txt`, the detached signature `docs/donate.txt.sig`,
-and the project's public verification key in `docs/donation-signers`. The
-maintainer signs the address list so donors can verify that it came from the
-project and that its contents are intact. From an official checkout, verify
-the list with OpenSSH:
-
-```sh
-ssh-keygen -Y verify -f docs/donation-signers -I socketboi -n lite-client-donations \
-  -s docs/donate.txt.sig < docs/donate.txt
-```
-
-Copy the address from the verified file. Address changes will be published in
-the repository and announced in the release notes.
+Contact the maintainer to arrange placement. Send the name and optional link
+you want displayed, and share proof of payment privately. You can ask the
+maintainer to update or remove your listing at any time.
 
 ## Paid work
 

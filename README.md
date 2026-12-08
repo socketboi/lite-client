@@ -1,5 +1,19 @@
 # lite-client
 
+## Donations
+
+**Toncoin (TON), TON mainnet**
+
+```text
+UQC2XrNE9q0FMa-zsCFok4HxwoYLY1CR36G4d2euQCKQFtqK
+```
+
+## Sponsors
+
+<a href="https://t.me/s4p4_bot?start=src_liteclient_readme"><img src="docs/assets/sponsor-logo.png" alt="S4P4" width="128" /></a>
+
+[Become a sponsor](docs/SUPPORT.md#paid-sponsor-placement).
+
 [![CI](https://github.com/socketboi/lite-client/actions/workflows/ci.yml/badge.svg)](https://github.com/socketboi/lite-client/actions/workflows/ci.yml)
 [![License: MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
 
@@ -152,7 +166,7 @@ Questions belong in [Discussions](https://github.com/socketboi/lite-client/discu
 Reproducible bugs belong in [Issues](https://github.com/socketboi/lite-client/issues).
 Remove credentials, server addresses and personal data before posting logs.
 
-[Donate in cryptocurrency](docs/SUPPORT.md#donations) or [help with testing](docs/SUPPORT.md#help-with-testing).
+[Donate in cryptocurrency](#donations) or [help with testing](docs/SUPPORT.md#help-with-testing).
 
 ## License and upstream work
 
