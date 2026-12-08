@@ -3,24 +3,26 @@
 Donations help pay for test routers, VPS instances for compatibility tests, and
 maintainer time.
 
-## Donate directly
+## Donations
 
-**Donations are not open yet.** Wait for the signed address list on this page
-before sending funds.
+You can make a voluntary donation of any amount by transferring cryptocurrency
+directly to a project wallet.
 
-The first planned option is **USDT on TRON (TRC-20)**. Donations will go directly
-to a project wallet. Each published entry will identify the asset, network and
-receiving address. Use that exact network in your wallet or exchange. TRON
-transfers are public.
+The first donation option is **Toncoin (TON) on TON mainnet**. The receiving
+address is recorded in [the donation address list](donate.txt). Wait for the
+project signature and verify it before sending funds.
 
-TON and Monero will be listed when their verified receiving addresses are
-available. Donations are voluntary gifts.
+Each entry in the signed list gives the asset, network and receiving address.
+Use the listed asset and network when sending from a wallet or an exchange.
 
 ## Verify a published address
 
 When donations open, the [official repository](https://github.com/socketboi/lite-client)
-will publish `docs/donate.txt`, its signature, and the project's dedicated public
-signer. From an official checkout, verify the list with OpenSSH:
+will publish `docs/donate.txt`, the detached signature `docs/donate.txt.sig`,
+and the project's public verification key in `docs/donation-signers`. The
+maintainer signs the address list so donors can verify that it came from the
+project and that its contents are intact. From an official checkout, verify
+the list with OpenSSH:
 
 ```sh
 ssh-keygen -Y verify -f docs/donation-signers -I socketboi -n lite-client-donations \

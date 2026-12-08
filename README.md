@@ -152,7 +152,7 @@ Questions belong in [Discussions](https://github.com/socketboi/lite-client/discu
 Reproducible bugs belong in [Issues](https://github.com/socketboi/lite-client/issues).
 Remove credentials, server addresses and personal data before posting logs.
 
-[Support the project](docs/SUPPORT.md) for donation availability and ways to help with testing.
+[Donate in cryptocurrency](docs/SUPPORT.md#donations) or [help with testing](docs/SUPPORT.md#help-with-testing).
 
 ## License and upstream work
 
