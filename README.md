@@ -2,7 +2,7 @@
 
 ## Donations
 
-**Toncoin (TON), TON mainnet**
+**Toncoin (TON)**
 
 ```text
 UQC2XrNE9q0FMa-zsCFok4HxwoYLY1CR36G4d2euQCKQFtqK
