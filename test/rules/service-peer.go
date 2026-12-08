@@ -48,7 +48,7 @@ func write(path string, value any) {
 	check(os.WriteFile(path, append(data, '\n'), 0600))
 }
 
-func setup(root string) {
+func setup(root, referenceVersion string) {
 	check(os.Mkdir(root, 0700))
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	check(err)
@@ -72,7 +72,7 @@ func setup(root string) {
 			"settings": map[string]any{"clients": []any{map[string]any{"id": "00000000-0000-4000-8000-000000000001", "flow": "xtls-rprx-vision", "email": "vm-test"}}, "decryption": "none"},
 			"streamSettings": map[string]any{"network": "raw", "security": "reality", "realitySettings": map[string]any{
 				"target": "127.0.0.1:29622", "serverNames": []string{"vm.test"}, "privateKey": private, "shortIds": []string{"0123abcd"},
-				"minClientVer": "26.10.31", "maxClientVer": "26.10.31"}}}},
+				"minClientVer": referenceVersion, "maxClientVer": referenceVersion}}}},
 		"outbounds": []any{map[string]any{"protocol": "freedom", "settings": map[string]any{"finalRules": []any{
 			map[string]any{"action": "allow", "ip": []string{"198.51.100.9/32"}}}}}},
 	})
@@ -255,7 +255,10 @@ func main() {
 			time.Sleep(time.Hour)
 		}
 	case "setup":
-		setup(os.Args[2])
+		if len(os.Args) != 4 {
+			panic("expected Xray reference version")
+		}
+		setup(os.Args[2], os.Args[3])
 	case "cover":
 		serve(os.Args[2], true)
 	case "serve":

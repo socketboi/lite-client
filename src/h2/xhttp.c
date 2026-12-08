@@ -8,19 +8,53 @@
 #include "reality/browser.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Credit is returned once a quarter of the window has been spent. Per frame it would be one packet
  * of overhead for every packet of payload; left until the window is empty it would be a stall. */
 #define CREDIT_AT (LC_XHTTP_STREAM_WINDOW / 4u)
+#define H2_PRIORITY_FLAG 0x20u
+#define H2_CONTINUATION 0x09u
+#define H2_PUSH_PROMISE 0x05u
+#define XHTTP_PATH_MAX 125u
+
+int lc_xhttp_path_supported(const char *path)
+{
+    if (path[0] != '/' || strlen(path) > XHTTP_PATH_MAX)
+        return 0;
+    for (const unsigned char *p = (const unsigned char *)path + 1; *p != 0; p++) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '/' || *p == '.' || *p == '_' || *p == '-' || *p == '~'))
+            return 0;
+    }
+    return 1;
+}
+
+int lc_xhttp_host_supported(const char *host)
+{
+    return host[0] != '\0' && strlen(host) <= LC_XHTTP_HOST_MAX;
+}
+
+void lc_xhttp_free(lc_xhttp *x)
+{
+    if (x->decoder != NULL) {
+        lc_hpack_dec_free(x->decoder);
+        free(x->decoder);
+        x->decoder = NULL;
+    }
+}
 
 long lc_xhttp_open(lc_xhttp *x, const char *host, const char *path, uint8_t *out, size_t cap)
 {
     memset(x, 0, sizeof *x);
+    if (!lc_xhttp_host_supported(host) || !lc_xhttp_path_supported(path))
+        return -1;
     x->stream = 1u;
     x->send_stream = 65535; /* until the peer's SETTINGS says otherwise, which is the default */
     x->peer_initial_window = 65535u;
     x->send_conn = 65535;
+    x->recv_stream = LC_XHTTP_STREAM_WINDOW;
 
     /* The padding: a run of one letter, in the query string of a URL that goes in `referer`. Its
      * length is drawn from the same range Xray uses when nothing is configured. */
@@ -28,14 +62,13 @@ long lc_xhttp_open(lc_xhttp *x, const char *host, const char *path, uint8_t *out
     if (lc_pad_draw(LC_XHTTP_PAD_MIN, LC_XHTTP_PAD_MAX, &pad_len) != 0)
         return -1;
 
-    char slashed[128];
+    char slashed[XHTTP_PATH_MAX + 2u];
     size_t plen = strlen(path);
-    if (plen == 0 || plen + 2u > sizeof slashed)
-        return -1;
     /* The trailing slash the reference sends and the configuration does not mention. */
     snprintf(slashed, sizeof slashed, "%s%s", path, path[plen - 1u] == '/' ? "" : "/");
 
-    char referer[LC_XHTTP_PAD_MAX + 256u];
+    char referer[sizeof("https://?x_padding=") + LC_XHTTP_HOST_MAX + sizeof slashed - 1u +
+                 LC_XHTTP_PAD_MAX - 1u];
     int  n = snprintf(referer, sizeof referer, "https://%s%s?x_padding=", host, slashed);
     if (n < 0 || (size_t)n + pad_len + 1u > sizeof referer)
         return -1;
@@ -105,11 +138,6 @@ long lc_xhttp_open(lc_xhttp *x, const char *host, const char *path, uint8_t *out
     for (unsigned i = 0; i < nh; i++)
         fields[nf++] = hdr[order[i]];
 
-    uint8_t block[LC_XHTTP_PAD_MAX + 1024u];
-    long    blen = lc_hpack_encode(fields, nf, block, sizeof block);
-    if (blen < 0)
-        return -1;
-
     size_t off = 0;
     size_t w = lc_h2_preface(out, cap);
     if (w == 0)
@@ -125,13 +153,16 @@ long lc_xhttp_open(lc_xhttp *x, const char *host, const char *path, uint8_t *out
     if (w == 0)
         return -1;
     off += w;
-    x->owed_conn = 0;
-
-    /* Not END_STREAM: the request body is the upload channel and stays open. */
-    w = lc_h2_headers(out + off, cap - off, x->stream, block, (size_t)blen, 0);
-    if (w == 0)
+    if (cap - off < LC_H2_HEADER)
         return -1;
-    off += w;
+    long blen = lc_hpack_encode(fields, nf, out + off + LC_H2_HEADER, cap - off - LC_H2_HEADER);
+    if (blen < 0 || (size_t)blen > LC_H2_MAX_FRAME)
+        return -1;
+    /* The upload stays open. The encoder wrote the block immediately after the header. */
+    if (lc_h2_put_header(out + off, cap - off, (uint32_t)blen, LC_H2_HEADERS, LC_H2_END_HEADERS,
+                         x->stream) == 0)
+        return -1;
+    off += LC_H2_HEADER + (size_t)blen;
 
     return (long)off;
 }
@@ -139,7 +170,7 @@ long lc_xhttp_open(lc_xhttp *x, const char *host, const char *path, uint8_t *out
 size_t lc_xhttp_data(lc_xhttp *x, size_t len, uint8_t *out, size_t cap, size_t *carried)
 {
     *carried = 0;
-    if (x->ended || len == 0)
+    if (x->upload_ended || len == 0)
         return 0;
 
     /* Whichever of the two runs out first, and never more than one frame's worth. */
@@ -161,25 +192,103 @@ size_t lc_xhttp_data(lc_xhttp *x, size_t len, uint8_t *out, size_t cap, size_t *
     return w;
 }
 
+size_t lc_xhttp_end_upload(lc_xhttp *x, uint8_t *out, size_t cap)
+{
+    if (x->upload_ended)
+        return 0;
+    size_t n = lc_h2_data_header(out, cap, x->stream, 0, 1);
+    if (n != 0)
+        x->upload_ended = 1;
+    return n;
+}
+
 size_t lc_xhttp_credit(lc_xhttp *x, uint32_t n, uint8_t *out, size_t cap)
 {
-    x->owed_stream += n;
-    x->owed_conn += n;
-    if (x->owed_stream < CREDIT_AT)
+    const size_t update_size = LC_H2_HEADER + 4u;
+    if (n > LC_XHTTP_STREAM_WINDOW - x->recv_stream - x->owed_credit)
         return 0;
-
-    size_t off = 0;
-    size_t w = lc_h2_window_update(out, cap, x->stream, x->owed_stream);
-    if (w == 0)
+    x->owed_credit += n;
+    if (x->owed_credit < CREDIT_AT || cap < 2u * update_size)
         return 0;
-    off += w;
-    x->owed_stream = 0;
+    size_t stream = lc_h2_window_update(out, cap, x->stream, x->owed_credit);
+    size_t connection = lc_h2_window_update(out + stream, cap - stream, 0, x->owed_credit);
+    x->recv_stream += x->owed_credit;
+    x->owed_credit = 0;
+    return stream + connection;
+}
 
-    w = lc_h2_window_update(out + off, cap - off, 0, x->owed_conn);
-    if (w == 0)
-        return off;
-    x->owed_conn = 0;
-    return off + w;
+static void response_field(void *ctx, lc_hpack_dec *d)
+{
+    lc_xhttp *x = ctx;
+    x->header_bytes += (uint64_t)d->name_len + d->value_len + 32u;
+    if (x->header_bytes > LC_H2_MAX_HEADER_LIST) {
+        d->emit_off = 1;
+        x->status = -1;
+    } else if (d->name_len > 0 && d->name[0] == ':') {
+        if (x->got_response || x->regular_header || x->status != 0 || d->name_len != 7u ||
+            memcmp(d->name, ":status", 7u) != 0 || d->value_len != 3u ||
+            d->value[0] < '1' || d->value[0] > '5' || d->value[1] < '0' || d->value[1] > '9' ||
+            d->value[2] < '0' || d->value[2] > '9') {
+            x->status = -1;
+            d->emit_off = 1;
+        } else {
+            x->status = (d->value[0] - '0') * 100 + (d->value[1] - '0') * 10 + d->value[2] - '0';
+        }
+    } else {
+        x->regular_header = 1;
+    }
+}
+
+static int response_headers(lc_xhttp *x, const lc_h2_hd *hd, const uint8_t *p)
+{
+    if (hd->stream != x->stream || x->ended)
+        return -1;
+    size_t n = hd->len;
+    if (hd->type == LC_H2_HEADERS) {
+        if (hd->flags & LC_H2_PADDED) {
+            if (n == 0 || p[0] >= n)
+                return -1;
+            n -= (size_t)p[0] + 1u;
+            p++;
+        }
+        if (hd->flags & H2_PRIORITY_FLAG) {
+            if (n < 5u)
+                return -1;
+            p += 5;
+            n -= 5u;
+        }
+        x->status = 0;
+        x->regular_header = 0;
+        x->header_bytes = 0;
+        x->header_end_stream = (hd->flags & LC_H2_END_STREAM) != 0;
+        if (x->decoder == NULL) {
+            x->decoder = calloc(1, sizeof *x->decoder);
+            if (x->decoder == NULL)
+                return -1;
+            x->decoder->max_str = LC_H2_MAX_HEADER_LIST;
+        }
+    }
+    if (n > 2u * (LC_H2_MAX_HEADER_LIST - x->header_bytes) ||
+        lc_hpack_write(x->decoder, p, n, response_field, x) != 0 || x->status < 0)
+        return -1;
+    x->continuation = (hd->flags & LC_H2_END_HEADERS) == 0;
+    if (x->continuation)
+        return 1;
+    if (lc_hpack_close(x->decoder) != 0)
+        return -1;
+    if (x->got_response) {
+        if (!x->header_end_stream)
+            return -1;
+    } else if (x->status >= 100 && x->status < 200 && x->status != 101) {
+        return x->header_end_stream ? -1 : 1;
+    } else if (x->status != 200) {
+        /* DefaultHTTPClient.OpenStream in splithttp/client.go only exposes a 200 body. */
+        return -1;
+    } else {
+        x->got_response = 1;
+    }
+    x->ended = x->header_end_stream;
+    return 1;
 }
 
 int lc_xhttp_read(lc_xhttp *x, const uint8_t *in, size_t len, lc_xhttp_event *ev)
@@ -191,39 +300,34 @@ int lc_xhttp_read(lc_xhttp *x, const uint8_t *in, size_t len, lc_xhttp_event *ev
         return len < LC_H2_HEADER ? 0 : -1;
     if (len < LC_H2_HEADER + hd.len)
         return 0;
+    if (x->continuation != (hd.type == H2_CONTINUATION) ||
+        (!x->got_settings && (hd.type != LC_H2_SETTINGS || (hd.flags & LC_H2_ACK))))
+        return -1;
 
     const uint8_t *payload = in + LC_H2_HEADER;
     ev->consumed = LC_H2_HEADER + hd.len;
 
     switch (hd.type) {
     case LC_H2_DATA:
-        /* Padding on a DATA frame is a length byte and then that many bytes at the end. This client
-         * never sends one; the peer may, and a reader that ignored the flag would hand the padding
-         * to the caller as if it were payload. */
-        if (hd.flags & 0x08u) {
-            if (hd.len == 0 || payload[0] >= hd.len)
-                return -1;
-            ev->body = payload + 1;
-            ev->body_len = hd.len - 1u - payload[0];
-        } else {
-            ev->body = payload;
-            ev->body_len = hd.len;
-        }
+        if (!x->got_response || x->ended || hd.stream != x->stream || hd.len > x->recv_stream ||
+            lc_h2_data_body(&hd, payload, &ev->body, &ev->body_len) != 0)
+            return -1;
+        ev->flow_bytes = hd.len;
+        x->recv_stream -= hd.len;
         if (hd.flags & LC_H2_END_STREAM)
             x->ended = 1;
         return 1;
 
     case LC_H2_HEADERS:
-        /* The answer's own headers. Their contents decide nothing here — the status is not a
-         * tunnel-level signal, and the body is the tunnel — but the frame has to be stepped over. */
-        x->got_response = 1;
-        if (hd.flags & LC_H2_END_STREAM)
-            x->ended = 1;
-        return 1;
+    case H2_CONTINUATION:
+        return response_headers(x, &hd, payload);
 
     case LC_H2_SETTINGS:
+        if (hd.stream != 0 || hd.len % 6u != 0u || ((hd.flags & LC_H2_ACK) && hd.len != 0))
+            return -1;
         if (hd.flags & LC_H2_ACK)
             return 1;
+        x->got_settings = 1;
         /* The one setting that changes what this client may do. Every stream's window moves by the
          * difference, not to the value — a peer that raises it mid-connection is adding to what was
          * already granted. */
@@ -238,7 +342,10 @@ int lc_xhttp_read(lc_xhttp *x, const uint8_t *in, size_t len, lc_xhttp_event *ev
                  * A peer that sends SETTINGS twice — which nothing forbids — would otherwise have
                  * the first change counted again in the second, and the window this client believes
                  * it has would drift further from the truth with every one. */
-                x->send_stream += (int64_t)v - (int64_t)x->peer_initial_window;
+                int64_t stream = x->send_stream + (int64_t)v - (int64_t)x->peer_initial_window;
+                if (stream > 0x7fffffff)
+                    return -1;
+                x->send_stream = stream;
                 x->peer_initial_window = v;
             }
         }
@@ -246,7 +353,7 @@ int lc_xhttp_read(lc_xhttp *x, const uint8_t *in, size_t len, lc_xhttp_event *ev
         return 1;
 
     case LC_H2_WINDOW_UPDATE: {
-        if (hd.len != 4u)
+        if (hd.len != 4u || (hd.stream != 0 && hd.stream != x->stream))
             return -1;
         uint32_t incr = ((uint32_t)payload[0] & 0x7fu) << 24 | (uint32_t)payload[1] << 16 |
                         (uint32_t)payload[2] << 8 | payload[3];
@@ -267,7 +374,7 @@ int lc_xhttp_read(lc_xhttp *x, const uint8_t *in, size_t len, lc_xhttp_event *ev
     }
 
     case LC_H2_PING:
-        if (hd.len != 8u)
+        if (hd.len != 8u || hd.stream != 0)
             return -1;
         if (!(hd.flags & LC_H2_ACK)) {
             /* Answered with the same eight bytes, which is the whole of what a ping asks for. A
@@ -281,10 +388,16 @@ int lc_xhttp_read(lc_xhttp *x, const uint8_t *in, size_t len, lc_xhttp_event *ev
         return 1;
 
     case LC_H2_RST_STREAM:
+    case H2_PUSH_PROMISE:
+        return -1;
     case LC_H2_GOAWAY:
-        /* The peer has finished with this stream, or with the connection. Either way there is
-         * nothing further to carry, and pretending otherwise would leave the caller waiting. */
-        x->ended = 1;
+        if (hd.len < 8u || hd.stream != 0)
+            return -1;
+        uint32_t last = (uint32_t)(payload[0] & 0x7fu) << 24 | (uint32_t)payload[1] << 16 |
+                        (uint32_t)payload[2] << 8 | payload[3];
+        if (last < x->stream || payload[4] || payload[5] || payload[6] || payload[7])
+            return -1;
+        /* Graceful GOAWAY permits the current stream to finish. */
         return 1;
 
     default:

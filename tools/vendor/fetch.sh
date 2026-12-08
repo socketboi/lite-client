@@ -5,6 +5,8 @@
 #
 #   sh tools/vendor/fetch.sh            fetch whatever is missing
 #   sh tools/vendor/fetch.sh --force    re-fetch everything (deletes vendor/<name> first)
+#   sh tools/vendor/fetch.sh --clean-checkout
+#       restore pinned files and remove untracked files from disposable CI checkouts
 #
 # Nothing here is committed to this repository: every tree keeps its own history and licence (see
 # THIRD_PARTY_NOTICES.md). `make check-vendor` compares what is in vendor/ with the pinned table in
@@ -20,7 +22,29 @@ cd "$(dirname "$0")/../.."
 mkdir -p vendor
 
 force=0
-[ "${1:-}" = "--force" ] && force=1
+clean_checkout=0
+case "${1:-}" in
+    '') ;;
+    --force) force=1 ;;
+    --clean-checkout) clean_checkout=1 ;;
+    *) echo "usage: $0 [--force|--clean-checkout]" >&2; exit 2 ;;
+esac
+
+restore_worktree() {
+    # Rewrite files even if the cache preserved their original size and timestamps.
+    git -C "$1" reset -q --hard "$2" &&
+        git -C "$1" checkout-index --all --force &&
+        git -C "$1" clean -q -ffdx
+}
+
+prepare_submodule() {
+    [ -n "$sub" ] || return 0
+    git -C "$dir" -c core.autocrlf=false submodule -q update --init --checkout --force --depth 1 "$sub" || return $?
+    if [ "$clean_checkout" = 1 ]; then
+        sub_rev=$(git -C "$dir" rev-parse "$rev:$sub") || return $?
+        restore_worktree "$dir/$sub" "$sub_rev" || return $?
+    fi
+}
 
 # name  url  commit  [sparse directories, comma separated]
 PINS='
@@ -54,14 +78,18 @@ while read -r name url rev sparse; do
         mbedtls) sub=framework ;;
         *)       sub= ;;
     esac
-    # A checkout with no commit is what an interrupted fetch leaves behind, and one whose submodule
-    # is empty is what an interrupted submodule update leaves: both are fetched again rather than
-    # reported as fine. One at another revision is left alone and reported. Only a directory with
-    # its own .git is asked: anywhere else git would walk up to the repository this one sits in and
-    # answer with ITS head.
+    # Check only repositories with their own .git. Git would otherwise walk up to the enclosing
+    # repository. Only disposable cache checkouts can be replaced automatically.
     have=
     [ -e "$dir/.git" ] && have=$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null || true)
-    if [ -n "$have" ] && [ "$force" = 0 ]; then
+    if [ "$clean_checkout" = 1 ] && [ -n "$have" ]; then
+        if [ "$have" = "$rev" ] && restore_worktree "$dir" "$rev" && prepare_submodule; then
+            echo "  clean $name ${rev%"${rev#????????}"}"
+        else
+            echo "  rebuild $name cache from pinned source" >&2
+            have=
+        fi
+    elif [ -n "$have" ] && [ "$force" = 0 ]; then
         if [ "$have" != "$rev" ]; then
             echo "  FAIL  $name is at $have, pinned $rev: run with --force to replace it"
             stale=1
@@ -70,25 +98,25 @@ while read -r name url rev sparse; do
         if [ -z "$sub" ] || [ -n "$(ls -A "$dir/$sub" 2>/dev/null)" ]; then
             echo "  ok    $name ${rev%"${rev#????????}"}"
             continue
+        else
+            echo "  ...   $name is at its pin but $sub is empty: fetching it again"
+            have=
         fi
-        echo "  ...   $name is at its pin but $sub is empty: fetching it again"
     fi
-    rm -rf "$dir"
-    echo "  fetch $name ${rev%"${rev#????????}"}"
-    git init -q "$dir"
-    # Citations are line numbers and several generators read these files byte for byte, so the
-    # checkout must be exactly upstream's: no CRLF conversion on Windows, and mlkem-native's proof
-    # harnesses have paths past Windows' 260-character limit.
-    git -C "$dir" config core.autocrlf false
-    git -C "$dir" config core.longpaths true
-    git -C "$dir" remote add origin "$url"
-    if [ -n "${sparse:-}" ]; then
-        git -C "$dir" sparse-checkout set --cone $(echo "$sparse" | tr ',' ' ')
-    fi
-    git -C "$dir" fetch -q --depth 1 origin "$rev"
-    git -C "$dir" -c advice.detachedHead=false checkout -q FETCH_HEAD
-    if [ -n "$sub" ]; then
-        git -C "$dir" -c core.autocrlf=false submodule -q update --init --depth 1 "$sub"
+    if [ -z "$have" ] || [ "$force" = 1 ]; then
+        rm -rf "$dir"
+        echo "  fetch $name ${rev%"${rev#????????}"}"
+        git init -q "$dir"
+        # Preserve upstream line numbers and bytes, including on Windows with long paths.
+        git -C "$dir" config core.autocrlf false
+        git -C "$dir" config core.longpaths true
+        git -C "$dir" remote add origin "$url"
+        if [ -n "${sparse:-}" ]; then
+            git -C "$dir" sparse-checkout set --cone $(echo "$sparse" | tr ',' ' ')
+        fi
+        git -C "$dir" fetch -q --depth 1 origin "$rev"
+        git -C "$dir" -c advice.detachedHead=false checkout -q FETCH_HEAD
+        prepare_submodule
     fi
     # zlib's zconf.h as ./configure leaves it on Linux, which is how the zlib on the router was
     # built: the two switches configure turns on for a system with unistd.h and stdarg.h.

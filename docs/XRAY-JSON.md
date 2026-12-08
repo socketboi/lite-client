@@ -27,8 +27,9 @@ sh package-xray/lc-xray --core /absolute/path/to/xray run client.json
 
 Supply several files in their merge order, or use `--confdir DIRECTORY`.
 Files in that directory are sorted by name and loaded after any explicit
-files. Xray reports its own validation errors. Keep the output private if it
-contains configuration data. Stop a foreground run with Ctrl+C.
+files. The launcher passes this list explicitly. A missing selected file fails
+validation or startup. Relative Lua paths resolve from that directory. Xray
+reports its own validation errors. Keep output containing config data private. Stop a foreground run with Ctrl+C.
 
 ## OpenWrt
 
@@ -43,7 +44,7 @@ make package/lite-client-xray/compile
 ```
 
 Install the resulting package with the matching package manager. An OpenWrt
-25.12 build produces `lite-client-xray-26.11.9-r1.apk`. The installed package
+25.12 build produces `lite-client-xray-26.11.9-r2.apk`. The installed package
 contains about 31.5 MiB of files before filesystem compression.
 
 Select the optional `lite-client-xray-geodata` package in the SDK if the
@@ -77,9 +78,12 @@ Check available flash before installing the executable and any data packages.
 
 ```sh
 sh package-xray/check-runtime.sh
+make check-xray-apk
 ```
 
 Run on x86-64 Linux with curl, Python 3 and OpenSSL. The script verifies the
 release archive's SHA-256 before running Xray. The suite validates each inbound
 and exercises multiple config files, listeners and outbound routes with local
 traffic.
+The APK check builds both packages using the pinned OpenWrt AArch64 SDK, installs
+them with APK and runs the installed Xray under QEMU with the installed geodata.

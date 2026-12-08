@@ -14,6 +14,9 @@ import shutil
 import subprocess
 
 
+CREDENTIALS=('uuid','auth','obfs','sni','hysteria-tls')
+
+
 def package_version(source, build=None):
     recipe=(source/'package/release.mk').read_text()
     fields=[re.findall(r'^'+key+r':=([0-9.]+)$',recipe,re.M) for key in ('LC_PACKAGE_BASE_VERSION','LC_PACKAGE_RELEASE')]
@@ -84,10 +87,11 @@ def main():
         stage=output/(name+'-payload'); stage.mkdir()
         run(apk,'extract','--allow-untrusted','--destination',stage,package)
         conf=(stage/'lib/apk/packages'/(name+'.conffiles')).read_text().split()
-        expected={'/etc/config/lite-client','/etc/lite-client/uuid','/etc/lite-client/auth','/etc/lite-client/obfs'}
-        assert set(conf)==expected
+        preserved={f'/etc/lite-client/{entry}' for entry in CREDENTIALS}
+        expected=preserved|{'/etc/config/lite-client'}
+        assert set(conf)==expected,(name,'conffiles',conf,expected)
         keep=(stage/'lib/upgrade/keep.d'/name).read_text().split()
-        assert set(keep)==expected-{'/etc/config/lite-client'}
+        assert set(keep)==preserved,(name,'sysupgrade keep',keep,preserved)
         static=(stage/'lib/apk/packages'/(name+'.conffiles_static')).read_text().splitlines()
         assert len(static)==1 and static[0].split()[0]=='/etc/config/lite-client'
         assert (stage/'etc/init.d/lite-client').read_bytes()==(source/'package/files/lite-client.init').read_bytes()
@@ -114,9 +118,9 @@ def main():
         run(*base,'add',old)
         config=root/'etc/config/lite-client'; config.write_text("config tunnel 'main'\n\toption enabled '0'\n# owner fixture\n")
         secrets={}
-        for entry in ('uuid','auth','obfs'):
+        for entry in CREDENTIALS:
             path=root/'etc/lite-client'/entry
-            value='00000000-0000-4000-8000-000000000001' if entry=='uuid' else 'fixture-'+entry
+            value={'uuid':'00000000-0000-4000-8000-000000000001','sni':'config.test'}.get(entry,'fixture-'+entry)
             path.write_text(value+'\n'); path.chmod(0o600)
             secrets[entry]=path.read_bytes()
         owned_config=config.read_bytes()
@@ -138,7 +142,7 @@ def main():
         assert version==expected_version,(version,expected_version)
         command=[emulator,'-L',sysroot,root/'usr/sbin/lc-tunnel']
         run(*command,root/'etc/lite-client/fingerprint.fpt','offline.invalid','443',
-            'config.test','00'*32,'0123abcd','@'+str(root/'etc/lite-client/uuid'),
+            '@'+str(root/'etc/lite-client/sni'),'00'*32,'0123abcd','@'+str(root/'etc/lite-client/uuid'),
             '19600','-w','4','--check-config')
         # Exercise the actual target open/fstat ABI, including a FIFO whose writer
         # would let a blocking open complete but leave fread waiting forever.

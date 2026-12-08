@@ -22,7 +22,7 @@ EVENTS=/var/run/lite-client-events
 # in one place only: conffiles takes no wildcards. Point auth_file or uuid_file somewhere else and
 # the credential is simply gone after a firmware upgrade, so it is said out loud here — this is
 # the only place where both sides are visible at once.
-PRESERVED="$STATE/uuid $STATE/auth $STATE/obfs"
+PRESERVED="$STATE/uuid $STATE/auth $STATE/obfs $STATE/sni $STATE/hysteria-tls"
 
 # Marks and routing tables this service owns. Chosen high and stated here because the router has
 # other software with the same idea: mwan3, SQM and fw4 all use marks, and a collision does not
@@ -283,14 +283,13 @@ EOF
 start_service() {
 	LC_START_RESULT=1
 	LC_WAIT_READY=0
-	# rc.common publishes an empty service even when validation refuses a repeated start.
-	# Remove our old interception before it can stop the previous instance and leave dead sockets.
-	lc_rules_down
-	config_load lite-client
+	procd_lock
+	config_load lite-client || return 1
 
-	local node port sni pbk sid uuid_file listen_port client_net enabled
+	local node port sni sni_file pbk sid uuid_file listen_port client_net enabled
 	local plane auth auth_file auth_arg obfs obfs_file obfs_arg rate pin
-	local flow udp_port workers enabled_raw lc_unused chrome_parrot lc_cp lc_check_error
+	local flow packet_encoding udp_port workers enabled_raw lc_unused chrome_parrot lc_cp lc_check_error
+	local xhttp_path block_quic=0
 
 	# Said out loud, because this was the one refusal in the whole file that was silent. `enabled` is
 	# read as a boolean, and anything outside the words config_get_bool knows becomes 0 — so `option
@@ -302,6 +301,7 @@ start_service() {
 	if [ "$enabled" != 1 ]; then
 		case "$enabled_raw" in
 		0 | off | false | no | disabled | '')
+			lc_rules_down
 			LC_START_RESULT=0
 			logger -t lite-client "disabled in the configuration; not starting" ;;
 		*)
@@ -314,6 +314,7 @@ start_service() {
 	config_get node        main node
 	config_get port        main port 443
 	config_get sni         main sni
+	config_get sni_file    main sni_file
 	config_get pbk         main public_key
 	config_get sid         main short_id
 	config_get uuid_file   main uuid_file "$STATE/uuid"
@@ -329,6 +330,8 @@ start_service() {
 	config_get gecko main gecko
 	config_get chrome_parrot main chrome_parrot
 	config_get flow        main flow xtls-rprx-vision
+	config_get packet_encoding main packet_encoding
+	config_get xhttp_path  main xhttp_path
 	config_get udp_port    main udp_port
 	config_get workers     main workers
 
@@ -340,6 +343,23 @@ start_service() {
 	# 80 and 443 from every address in `clients` into a process that is not there: what the household
 	# gets is not "the tunnel is down" but "there is no internet", and nothing in the log says why.
 	# Anything the binary learns from its arguments, this script can learn earlier and cheaper.
+	if [ -n "$sni_file" ]; then
+		[ -z "$sni" ] && { [ "$plane" != hysteria ] || [ -z "$pin" ]; } || {
+			logger -t lite-client "sni_file conflicts with the configured TLS options; not starting"
+			return 1
+		}
+		case "$sni_file" in
+		/*) sni="@$sni_file" ;;
+		*) logger -t lite-client "sni_file must be an absolute path; not starting"; return 1 ;;
+		esac
+		local feature=runtime-sni-file
+		[ "$plane" != hysteria ] || feature=runtime-hysteria-tls-file
+		if ! "$PROG" --features 2>/dev/null | grep -Fxq "$feature"; then
+			logger -t lite-client "binary does not support sni_file; update the package before activation"
+			return 1
+		fi
+		lc_warn_unpreserved "$sni_file" "SNI file"
+	fi
 	[ -n "$node" ] && [ -n "$sni" ] || {
 		logger -t lite-client "node and sni are required; not starting"
 		return 1
@@ -516,7 +536,7 @@ start_service() {
 		# that skips it because a field is blank is not a smaller client, it is a different promise.
 		# Refused here as well as in the program so that the reason reaches syslog, where somebody
 		# looking at a service that will not start actually looks.
-		if [ -z "$pin" ]; then
+		if [ -z "$pin" ] && [ -z "$sni_file" ]; then
 			logger -t lite-client "pin is not set: the node would not be authenticated at all"
 			logger -t lite-client "set 'pin' to the certificate's sha256, or to '-' to accept that"
 			logger -t lite-client "  openssl x509 -outform der | sha256sum   on the node"
@@ -531,10 +551,8 @@ start_service() {
 		# Without this the tunnel carries the household's traffic to whatever answered on that
 		# address, and its own log says so on every reconnect. It is a line in a config file here
 		# because that is the only place a router can be told.
-		# Always passed now, digest or dash — the empty case was refused above. The dash reaches the
-		# program as the waiver, so an operator who chose to run unauthenticated gets the tunnel and
-		# the warning, and one who simply forgot gets neither.
-		set -- "$@" -p "$pin"
+		# File mode carries the digest in the TLS profile. In literal mode a dash is an explicit waiver.
+		[ -z "$pin" ] || set -- "$@" -p "$pin"
 		[ "$pin" = "-" ] &&
 			logger -t lite-client "pin is '-': the node is deliberately not authenticated"
 		;;
@@ -597,6 +615,16 @@ start_service() {
 		;;
 	esac
 
+	[ -n "$packet_encoding" ] && set -- "$@" -e "$packet_encoding"
+	if [ -n "$xhttp_path" ]; then
+		case "$client_net" in
+		*[![:space:]]*) ;;
+		*) logger -t lite-client "XHTTP requires an explicit IPv4 clients list"; return 1 ;;
+		esac
+		set -- "$@" --xhttp-path "$xhttp_path"
+		block_quic=1
+	fi
+
 	# UDP on both planes, because the option is common to both — and because without it QUIC travels
 	# beside the tunnel rather than through it. A browser denied UDP/443 falls back to TCP by itself;
 	# a browser HANDED UDP/443 directly uses it, and says nothing about it.
@@ -633,12 +661,6 @@ start_service() {
 		return 1
 	fi
 
-	# Before the tunnel rather than after it, so that its first download already has the room. Past
-	# every refusal above: rejected configuration only cleans previous interception, without tuning TCP.
-	lc_tune_tcp
-
-	procd_open_instance
-	procd_set_param command "$@"
 	# Bounded RAM evidence can be drained by an external diagnostics collector.
 	# An ordinary service stop terminates the supervisor and records no crash.
 	mkdir -p "$EVENTS" || return 1
@@ -648,6 +670,14 @@ start_service() {
 	config_get diagnostic_client_id main diagnostic_client_id ''
 	case "$diagnostic_client_id" in *[!0-9]*) return 1 ;; esac
 	[ -z "$diagnostic_client_id" ] || { [ "${#diagnostic_client_id}" -le 10 ] && [ "$diagnostic_client_id" -le 2147483647 ]; } || return 1
+	lc_rules_up "$listen_port" "$client_net" "$node" "$udp_port" "$block_quic" || {
+		logger -t lite-client "could not apply the intercept policy; retaining any existing rules"
+		return 1
+	}
+	# Prepare TCP and the instance only after the policy is in place.
+	lc_tune_tcp
+	procd_open_instance
+	procd_set_param command "$@"
 	procd_set_param env "LC_EVENT_DIR=$EVENTS" "LC_SOURCE_VERSION=$source_version" "LC_PLANE=$plane" "LC_CLIENT_ID=$diagnostic_client_id"
 	# retry 0 means "respawn forever", and on the Hysteria2 plane that is now the only answer that
 	# keeps a tunnel. lc-tunnel does what the reference client does when the node does not answer at
@@ -664,13 +694,6 @@ start_service() {
 	procd_set_param file "$CONF" "$PROG" "$STATE/fingerprint.fpt"
 	procd_close_instance
 
-	# The rules follow command validation and instance preparation. rc.common::rc_procd publishes
-	# the service after start_service returns; procd_close_instance alone does not start a process.
-	lc_rules_up "$listen_port" "$client_net" "$node" "$udp_port" || {
-		logger -t lite-client "the intercept rules did not come up; nothing is intercepted"
-		logger -t lite-client "the tunnel instance is prepared for procd; check service status after startup"
-		return 1
-	}
 	LC_READY_TCP=$listen_port
 	LC_READY_UDP=$udp_port
 	LC_WAIT_READY=1
@@ -749,20 +772,21 @@ service_started() {
 }
 
 stop_service() {
+	[ "${LC_KEEP_RULES:-0}" = 0 ] || return 0
 	lc_rules_down
 }
 
-# Reloading means the rules and the process both have to come back consistent with the new config,
-# and the only way to be sure of that is to take everything down first. See lc_rules_up.
-#
-# Written out because without it `reload` is not `restart`: rc.common falls back to start alone, and
-# stop_service — the only caller of lc_rules_down — never runs. Set `enabled 0` and commit, or commit
-# a config this build refuses, and procd drops the instance while the interception stays behind:
-# every listed client's 80 and 443 pointing at a socket that no longer exists. "No internet at home",
-# with nothing in the log to connect it to the change that caused it.
-reload_service() {
-	stop
+# Keep interception through the process gap, including an invalid replacement
+# configuration. The rules drop selected packets when no listener owns them.
+restart() {
+	trap '' TERM
+	LC_KEEP_RULES=1 stop
+	trap - TERM
 	start
+}
+
+reload_service() {
+	restart
 }
 
 service_triggers() {
@@ -770,33 +794,34 @@ service_triggers() {
 	procd_add_interface_trigger "interface.*.up" wan /etc/init.d/lite-client restart
 }
 
-lc_rules_down() {
+lc_legacy_rules_down() {
 	local lc_family lc_table lc_tries
-	# Own one bit outside mwan3 and Tailscale masks. Remove only the reserved
-	# selector; explicitly retire both historical 0x40404 bindings on upgrade.
 	for lc_family in -4 -6; do
-		lc_tries=0
-		while [ "$lc_tries" -lt 32 ] && ip "$lc_family" rule del fwmark "$FWMARK/$FWMARK" lookup "$RT_TABLE" priority 102 2>/dev/null; do
-			lc_tries=$((lc_tries + 1))
-		done
 		for lc_table in 101 104; do
 			lc_tries=0
 			while [ "$lc_tries" -lt 32 ] && ip "$lc_family" rule del fwmark 0x40404 lookup "$lc_table" 2>/dev/null; do
 				lc_tries=$((lc_tries + 1))
 			done
 		done
+	done
+}
+
+lc_rules_down() {
+	local lc_family lc_tries
+	for lc_family in -4 -6; do
+		lc_tries=0
+		while [ "$lc_tries" -lt 32 ] && ip "$lc_family" rule del fwmark "$FWMARK/$FWMARK" lookup "$RT_TABLE" priority 102 2>/dev/null; do
+			lc_tries=$((lc_tries + 1))
+		done
 		ip "$lc_family" route flush table "$RT_TABLE" 2>/dev/null
 	done
+	lc_legacy_rules_down
 	nft delete table inet lite_client 2>/dev/null
 	return 0
 }
 
 lc_rules_up() {
-	local port="$1" clients="$2" node="$3" udp="$4"
-
-	# Down first, always. Starting is then the same whether or not a previous start left anything,
-	# which is the property the first version lacked.
-	lc_rules_down
+	local port="$1" clients="$2" node="$3" udp="$4" block_quic="${5:-0}"
 
 	# NOBODY LISTED MEANS NO CLIENT RULES — AND EVERYTHING ELSE STILL GOES UP.
 	#
@@ -835,33 +860,23 @@ lc_rules_up() {
 	# IPv6 especially: lc_rules_down clears v6 rules that lc_rules_up has never added, which is the
 	# shape of a plan rather than of an oversight. Until it is written, a dual-stack LAN reaches every
 	# name with an AAAA record directly, and only the v4 fallbacks come through here.
-	[ -n "$udp" ] || logger -t lite-client \
-		"udp_port is unset: UDP is not intercepted, so QUIC leaves this router directly"
+	if [ "$block_quic" = 1 ]; then
+		[ -z "$udp" ] || return 1
+		case "$clients" in *[![:space:]]*) ;; *) return 1 ;; esac
+		logger -t lite-client "XHTTP blocks IPv4 UDP/443 for the configured clients"
+	elif [ -z "$udp" ]; then
+		logger -t lite-client "udp_port is unset: UDP is not intercepted, so QUIC leaves this router directly"
+	fi
 	logger -t lite-client "IPv6 is not intercepted; only IPv4 ports 80 and 443 enter the tunnel"
 
-	ip rule add fwmark "$FWMARK/$FWMARK" lookup "$RT_TABLE" priority 102 || return 1
-	ip route add local default dev lo table "$RT_TABLE" || {
-		lc_rules_down
-		return 1
-	}
-
-	# THE WHOLE RULESET IN ONE TRANSACTION, not rule by rule — established on a router.
-	#
-	# Five early refusals (port, plane, public_key, uuid_file, a plane this build lacks) leave nothing
-	# behind. The sixth — a malformed entry in `clients` — did, and it was not cosmetic: the rules
-	# were added one at a time, `192.168.10.0/33` failed on ITS OWN line, and interception for the
-	# addresses listed BEFORE it was already up. No process existed by then, because the start had
-	# been judged a failure. That is exactly the hole the rules are raised last to avoid: a host on
-	# the LAN with 80 and 443 diverted into nothing. The log meanwhile said "nothing is intercepted",
-	# which was false, and "the tunnel itself is running", which was also false.
-	#
-	# `nft -f -` applies a ruleset atomically: one bad line cancels the whole of it, and a partial
-	# state does not exist for an instant. The refusal is closing again, as it was meant to be.
 	local script c
 
 	# Packets already belonging to a transparent socket: marked so the routing rule above delivers
 	# them to it, and accepted so nothing further reconsiders them.
+	# Ensure the table exists in the batch so replacement also works on first start.
 	script="add table inet lite_client
+delete table inet lite_client
+add table inet lite_client
 add chain inet lite_client prerouting { type filter hook prerouting priority mangle; policy accept; }
 add rule inet lite_client prerouting meta l4proto tcp socket transparent 1 meta mark set meta mark | $FWMARK counter accept
 "
@@ -904,7 +919,6 @@ add rule inet lite_client prerouting meta l4proto tcp socket transparent 1 meta 
 "
 		else
 			logger -t lite-client "node '$node': '$a' is not an address; not starting"
-			lc_rules_down
 			return 1
 		fi
 	done
@@ -917,25 +931,41 @@ add rule inet lite_client prerouting meta l4proto tcp socket transparent 1 meta 
 		# The interception is written for IPv4 only (`ip saddr`, `tproxy ip to`), so an IPv6 address
 		# here has always been a mistake — just, until now, a silent one. Saying so is our job: a host
 		# somebody listed and which is not intercepted goes straight out to the internet.
-		lc_clients_ok "$c" || {
-			lc_rules_down
-			return 1
-		}
-		script="${script}add rule inet lite_client prerouting ip saddr $c tcp dport { 80, 443 } meta mark set meta mark | $FWMARK counter
-add rule inet lite_client prerouting ip saddr $c tcp dport { 80, 443 } tproxy ip to :$port counter accept
+		lc_clients_ok "$c" || return 1
+		# Without a listening socket the tproxy expression skips the rest of its rule.
+		# The next verdict keeps those same packets from reaching normal forwarding.
+		script="${script}add rule inet lite_client prerouting ip saddr $c tcp dport { 80, 443 } tproxy ip to :$port meta mark set meta mark | $FWMARK counter accept
+add rule inet lite_client prerouting ip saddr $c tcp dport { 80, 443 } counter drop
 "
 		# UDP/443 is QUIC, and no other port is listed here on purpose: DNS (53) must not be diverted
 		# — the router's own resolver handles it — and everything indiscriminately would mean DHCP,
 		# NTP and whatever the router itself talks over.
-		[ -n "$udp" ] && script="${script}add rule inet lite_client prerouting ip saddr $c udp dport 443 meta mark set meta mark | $FWMARK counter
-add rule inet lite_client prerouting ip saddr $c udp dport 443 tproxy ip to :$udp counter accept
+		if [ "$block_quic" = 1 ]; then
+			# Insert ahead of the node exemption, which otherwise lets its UDP/443 go directly.
+			script="${script}insert rule inet lite_client prerouting ip saddr $c udp dport 443 counter drop
 "
+		elif [ -n "$udp" ]; then
+			script="${script}add rule inet lite_client prerouting ip saddr $c udp dport 443 tproxy ip to :$udp meta mark set meta mark | $FWMARK counter accept
+add rule inet lite_client prerouting ip saddr $c udp dport 443 counter drop
+"
+		fi
 	done
 
-	echo "$script" | nft -f - || {
-		logger -t lite-client "the intercept ruleset was refused as a whole; check 'clients' in $CONF"
-		lc_rules_down
+	local existing
+	set -- fwmark "$FWMARK/$FWMARK" lookup "$RT_TABLE" priority 102
+	existing=$(ip -4 rule show "$@") || return 1
+	ip -4 route replace local default dev lo table "$RT_TABLE" || return 1
+	if [ -z "$existing" ] && ! ip -4 rule add "$@"; then
+		ip -4 route del local default dev lo table "$RT_TABLE"
 		return 1
-	}
+	fi
+	if ! printf '%s' "$script" | nft -f -; then
+		if [ -z "$existing" ]; then
+			ip -4 rule del "$@"
+			ip -4 route del local default dev lo table "$RT_TABLE"
+		fi
+		return 1
+	fi
+	lc_legacy_rules_down
 	return 0
 }

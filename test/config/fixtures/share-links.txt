@@ -1,0 +1,3 @@
+vless://00000000-0000-4000-8000-000000000001@node.example:443?type=tcp&security=reality&encryption=none&sni=tls.example&pbk=hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo&sid=0123abcd&fp=firefox&flow=xtls-rprx-vision#Example%20REALITY
+hy2://fixture%2Buser:fixture%3Apass@hy.example/?pinSHA256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&insecure=1#Example%20Hysteria
+hysteria2://fixture-account@[2001:db8::1]:40000-40010/?sni=tls.example&pinSHA256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&insecure=true&obfs=salamander&obfs-password=fixture%2Bword#Example%20UDP

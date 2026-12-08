@@ -78,7 +78,8 @@ class PackagePayloadTests(unittest.TestCase):
                 self.assertEqual((stage/'usr/sbin/lc-tunnel').read_bytes(),Path(os.environ[env]).read_bytes())
 
     def test_conffiles_declare_late_credentials_without_the_managed_fingerprint(self):
-        expected={'/etc/config/lite-client','/etc/lite-client/uuid','/etc/lite-client/auth','/etc/lite-client/obfs'}
+        expected={'/etc/config/lite-client','/etc/lite-client/uuid','/etc/lite-client/auth','/etc/lite-client/obfs',
+                  '/etc/lite-client/sni','/etc/lite-client/hysteria-tls'}
         for variant in ('reality','hysteria'):
             with self.subTest(variant=variant):
                 stage=self.root/variant
@@ -86,7 +87,7 @@ class PackagePayloadTests(unittest.TestCase):
                 # Model APK's build-time static list before owner-created credentials exist.
                 static={n for n in declared if (stage/n.lstrip('/')).is_file()}
                 self.assertEqual(static,{'/etc/config/lite-client'})
-                for name in ('uuid','auth','obfs'):
+                for name in ('uuid','auth','obfs','sni','hysteria-tls'):
                     path=stage/'etc/lite-client'/name
                     path.write_text('fixture\n'); path.chmod(0o600)
                     self.addCleanup(path.unlink)

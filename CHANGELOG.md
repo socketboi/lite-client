@@ -15,8 +15,32 @@ The first public release. How the client got here, including what was tried and 
 
 ### Added
 
+- Cryptocurrency sponsorship terms and a sponsor section on the repository home page.
 - Toncoin donation address for TON mainnet in the project README.
-- Paid sponsor placement terms on the project home page.
+- Offline preparation of local VLESS/REALITY and pinned Hysteria 2 share links.
+  The host tool validates the whole list with the engine's preflight and writes
+  a private bundle with separate credential files.
+- Strict sing-box JSON import for standalone Hysteria 2 outbounds with a
+  single SHA-256 DER leaf pin, with or without Salamander.
+- Import standalone VLESS TCP/REALITY from sing-box JSON. Explicit plain
+  UDP and sing-box XUDP are available in `lc-tunnel` and OpenWrt UCI.
+- XHTTP stream-one checks the final HTTP/2 status and fragmented response
+  headers. The fetch probe closes the request body independently and validates
+  VLESS response headers across DATA frames.
+- `lc-tunnel --xhttp-path` carries VLESS TCP over XHTTP stream-one and
+  REALITY, with independent upload and download shutdown.
+- Xray JSON imports the TCP XHTTP stream-one subset. Standalone OpenWrt UCI
+  accepts `xhttp_path` and blocks IPv4 UDP/443 for its selected clients.
+- Strict Xray JSON import for standalone VLESS/TCP/REALITY outbounds with
+  Firefox. Profiles with additional outbounds, unsupported settings or
+  routing policy are rejected as a whole.
+
+- REALITY accepts an explicit `@FILE` SNI source (`sni_file` in UCI). Atomic
+  name updates affect new TLS dials across all workers without restarting
+  the process or disturbing existing sessions. File ownership, permissions,
+  type and content are checked at startup and on every fresh dial; invalid
+  input fails closed. Package release r5 preserves the SNI file on upgrades.
+
 - The stock UCI profile assigns separate TCP and UDP listener ports, so native
   first-install validation accepts it without manual edits. The profile is
   checked with real OpenWrt UCI on MIPS and AArch64.
@@ -108,6 +132,8 @@ The first public release. How the client got here, including what was tried and 
 
 ### Fixed
 
+- Exercise repeated UDP datagrams, including fragmented messages, against
+  the Hysteria 2.14.0 server in the LiteClient interoperability gate.
 - Package revision `r2` preserves foreign packet-mark bits and reserves only
   `0x1000000/0x1000000`, with RPDB priority 102 before mwan3 member rules.
   Upgrade cleanup retires the historical `0x40404` rules for tables 101 and 104.

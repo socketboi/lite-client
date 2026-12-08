@@ -191,6 +191,8 @@ define Package/lite-client/conffiles
 /etc/lite-client/uuid
 /etc/lite-client/auth
 /etc/lite-client/obfs
+/etc/lite-client/sni
+/etc/lite-client/hysteria-tls
 endef
 
 Package/lite-client-hysteria/conffiles = $(Package/lite-client/conffiles)

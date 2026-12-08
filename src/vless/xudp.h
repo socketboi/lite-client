@@ -126,6 +126,10 @@ int lc_xudp_wrap(int first, const char *host, uint16_t port, const uint8_t globa
 int lc_xudp_wrap_unaddressed(int first, const char *host, uint16_t port, const uint8_t *payload,
                              size_t len, uint8_t *out, size_t out_cap, size_t *out_len);
 
+/* sing-box emits an address in both frames and omits Xray's global ID. */
+int lc_xudp_wrap_sing_box(int first, const char *host, uint16_t port, const uint8_t *payload,
+                          size_t len, uint8_t *out, size_t out_cap, size_t *out_len);
+
 /* NO END FRAME IS BUILT HERE, and one was — "the frame that ends the session, which the reference
  * sends and this client did not". It is sent by Mux's Writer.Close, on the Mux client's path; a VLESS
  * outbound with the Vision flow writes datagrams through xudp's PacketWriter, which has no Close

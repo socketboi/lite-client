@@ -163,6 +163,10 @@ int main(int argc, char **argv)
     memset(argv[7], 'x', strlen(argv[7]));
 
     const char *path = argv[8];
+    if (!lc_xhttp_host_supported(sni) || !lc_xhttp_path_supported(path)) {
+        fprintf(stderr, "invalid XHTTP SNI or path\n");
+        return LC_EXIT_CONFIG;
+    }
 
     char     target[256];
     uint16_t target_port = 80;
@@ -235,7 +239,7 @@ int main(int argc, char **argv)
     int  rn = snprintf(req, sizeof req,
                        "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: lc-xfetch\r\n\r\n",
                        target);
-    if (rn < 0 || hdr_len + (size_t)rn > sizeof body) {
+    if (rn < 0 || (size_t)rn >= sizeof req || hdr_len + (size_t)rn > sizeof body) {
         lc_close(fd);
         return LC_EXIT_FAILED;
     }
@@ -251,7 +255,9 @@ int main(int argc, char **argv)
         return LC_EXIT_FAILED;
     }
     if (send_app(fd, &cl, dh, dn, deadline) != 0 ||
-        send_app(fd, &cl, body, body_len, deadline) != 0) {
+        send_app(fd, &cl, body, body_len, deadline) != 0 ||
+        lc_xhttp_end_upload(&x, dh, sizeof dh) != sizeof dh ||
+        send_app(fd, &cl, dh, sizeof dh, deadline) != 0) {
         printf("cannot send the request\n");
         lc_close(fd);
         return LC_EXIT_FAILED;
@@ -262,20 +268,20 @@ int main(int argc, char **argv)
     static uint8_t plain[LC_REC_MAX_OPEN];
     /* Big enough for one frame of what we advertise: SETTINGS_MAX_FRAME_SIZE now says a megabyte,
      * the reference's number, so a peer may legally send one and this is where it lands. */
-    static uint8_t pending[LC_H2_MAX_READ_FRAME + LC_H2_HEADER];
+    static uint8_t pending[LC_H2_MAX_READ_FRAME + LC_H2_HEADER + LC_REC_MAX_OPEN];
     size_t         pending_len = 0;
     size_t         total = 0;
+    lc_vless_resp  vless = { 0 };
     int            saw_vless = 0;
     char           status[64] = { 0 };
 
-    for (;;) {
+    while (!x.ended) {
         size_t plain_len = 0;
         int    r = recv_app(fd, &cl, plain, sizeof plain, &plain_len, deadline);
         if (r != 0)
             break;
         if (pending_len + plain_len > sizeof pending) {
-            printf("the node sent more than this tool holds\n");
-            break;
+            goto invalid_response;
         }
         memcpy(pending + pending_len, plain, plain_len);
         pending_len += plain_len;
@@ -283,38 +289,24 @@ int main(int argc, char **argv)
         for (;;) {
             lc_xhttp_event ev;
             int            fr = lc_xhttp_read(&x, pending, pending_len, &ev);
-            if (fr < 0) {
-                printf("the node's framing is not something this can follow\n");
-                pending_len = 0;
-                break;
-            }
+            if (fr < 0)
+                goto invalid_response;
             if (fr == 0)
                 break;
 
             if (ev.reply_len > 0 && send_app(fd, &cl, ev.reply, ev.reply_len, deadline) != 0)
-                break;
+                goto invalid_response;
 
             const uint8_t *p = ev.body;
             size_t         n = ev.body_len;
             if (n > 0 && !saw_vless) {
-                /* VLESS answers with one byte of version and a length of addons, and the inner
-                 * connection begins after them.
-                 *
-                 * Split across two DATA frames it would need holding onto, which this tool does not
-                 * do — it reads one exchange and stops. Refused rather than waited for: waiting
-                 * would mean reading the same frame again for as long as the deadline allows. */
-                if (n < 2u) {
-                    printf("the node's answer begins in a frame too small to read it\n");
-                    return LC_EXIT_FAILED;
-                }
-                size_t addons = p[1];
-                if (n < 2u + addons) {
-                    printf("the node's answer begins in a frame too small to read it\n");
-                    return LC_EXIT_FAILED;
-                }
-                p += 2u + addons;
-                n -= 2u + addons;
-                saw_vless = 1;
+                size_t took = 0;
+                int response = lc_vless_response_feed(&vless, p, n, &took);
+                if (response < 0)
+                    goto invalid_response;
+                p += took;
+                n -= took;
+                saw_vless = response == 1;
             }
             if (n > 0) {
                 if (total == 0 && status[0] == '\0') {
@@ -325,35 +317,23 @@ int main(int argc, char **argv)
                 total += n;
             }
 
-            /* Credit for what the frame spent, so the node is not stopped by a window this tool
-             * forgot to reopen. What it spent is the whole DATA payload, not what came out of the
-             * strips above: RFC 9113 §6.9.1 charges the pad-length byte and the padding to the
-             * window alongside the application data, and the VLESS response header taken off the
-             * front was payload as far as HTTP/2 ever knew. Crediting the remainder gives back
-             * 1 + pad_len too little on every frame a peer pads towards the client, and the window
-             * closes on a transfer that has nothing else wrong with it. Xray's xhttp server does not
-             * pad inbound, so the shortfall only falls due against some other server.
-             *
-             * The nine bytes are read a second time because the event reports the body already
-             * stripped and does not say which kind of frame it came from. Only DATA may be credited:
-             * a WINDOW_UPDATE for bytes that never spent window carries the peer's send window past
-             * what was advertised, which is the same mistake in the other direction. */
-            lc_h2_hd fh;
-            if (lc_h2_get_header(pending, pending_len, &fh) == 0 && fh.type == LC_H2_DATA) {
+            if (ev.flow_bytes != 0u && !x.ended) {
                 uint8_t credit[2u * (LC_H2_HEADER + 4u)];
-                size_t  cn = lc_xhttp_credit(&x, fh.len, credit, sizeof credit);
+                size_t  cn = lc_xhttp_credit(&x, ev.flow_bytes, credit, sizeof credit);
                 if (cn > 0 && send_app(fd, &cl, credit, cn, deadline) != 0)
-                    break;
+                    goto invalid_response;
             }
 
             memmove(pending, pending + ev.consumed, pending_len - ev.consumed);
             pending_len -= ev.consumed;
+            if (x.ended)
+                break;
         }
-
-        if (x.ended)
-            break;
     }
 
+    if (!x.ended && lc_now_ms() < deadline)
+        goto invalid_response;
+    lc_xhttp_free(&x);
     lc_close(fd);
 
     if (total == 0) {
@@ -374,11 +354,17 @@ int main(int argc, char **argv)
      * exactly what that return means when the body has not. A stream that ends in the same
      * millisecond as the window is called cut off — a warning on a complete transfer, which is the
      * harmless direction of being wrong. */
-    if (lc_now_ms() >= deadline)
+    if (!x.ended)
         printf("%s\n%zu bytes through VLESS over XHTTP over REALITY — CUT OFF by this probe's "
                "%u s window, not by the end of the body: a rate over that window, not a total\n",
                status, total, (unsigned)(BODY_WINDOW_MS / 1000u));
     else
         printf("%s\n%zu bytes through VLESS over XHTTP over REALITY\n", status, total);
     return LC_EXIT_OK;
+
+invalid_response:
+    lc_xhttp_free(&x);
+    lc_close(fd);
+    printf("XHTTP response rejected (HTTP status %d) or closed before END_STREAM\n", x.status);
+    return LC_EXIT_FAILED;
 }

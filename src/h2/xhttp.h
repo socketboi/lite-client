@@ -16,6 +16,8 @@
 #ifndef LC_XHTTP_H
 #define LC_XHTTP_H
 
+#include "h2/hpack.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -54,9 +56,12 @@
 #define LC_XHTTP_PAD_MIN 100u
 #define LC_XHTTP_PAD_MAX 1000u
 
-/* Room the opening burst can need: preface, SETTINGS, WINDOW_UPDATE and a HEADERS frame whose
- * largest part is the padded referer. */
-#define LC_XHTTP_OPEN_MAX 2048u
+/* DNS name used as the HTTP/2 authority and in the padded Referer. */
+#define LC_XHTTP_HOST_MAX 253u
+
+/* Room for the authority and path twice, up to 999 padding bytes, the default
+ * browser headers, and the opening frame/preface headers. */
+#define LC_XHTTP_OPEN_MAX 3072u
 
 typedef struct {
     /* The one stream. Client-initiated streams are odd and this client opens exactly one. */
@@ -72,14 +77,20 @@ typedef struct {
      * the difference from it rather than from the default. */
     uint32_t peer_initial_window;
 
-    /* What we have taken delivery of and not yet given credit back for. Credit is returned in
-     * lumps rather than per frame: one WINDOW_UPDATE per DATA frame is a packet of overhead for
-     * every packet of payload. */
-    uint32_t owed_stream;
-    uint32_t owed_conn;
+    /* One inbound stream uses all connection credit. Both windows get the same increment. */
+    uint32_t recv_stream;
+    uint32_t owed_credit;
 
-    int got_response; /* the HEADERS of the answer have been seen */
-    int ended;        /* the peer closed the stream */
+    lc_hpack_dec *decoder;
+    uint64_t header_bytes;
+    int status;
+    int got_settings;
+    int got_response; /* final status 200 with a complete header block */
+    int continuation;
+    int header_end_stream;
+    int regular_header;
+    int ended;        /* the peer closed its side of the stream */
+    int upload_ended;
 } lc_xhttp;
 
 /* Writes everything that goes out before the first byte of payload: the connection preface, our
@@ -89,6 +100,9 @@ typedef struct {
  * handshake used. `path` is the configured path; the trailing slash is added here if it is missing,
  * because that is what the reference sends and the difference is visible to the server. */
 long lc_xhttp_open(lc_xhttp *x, const char *host, const char *path, uint8_t *out, size_t cap);
+int lc_xhttp_path_supported(const char *path);
+int lc_xhttp_host_supported(const char *host);
+void lc_xhttp_free(lc_xhttp *x);
 
 /* Frames `len` bytes of the client's traffic for the upload direction. Writes only the nine-byte
  * header — the payload follows it untouched, because copying a proxy's traffic twice is the cost
@@ -97,12 +111,14 @@ long lc_xhttp_open(lc_xhttp *x, const char *host, const char *path, uint8_t *out
  *
  * Returns the header length, or 0 when nothing can be sent right now. */
 size_t lc_xhttp_data(lc_xhttp *x, size_t len, uint8_t *out, size_t cap, size_t *carried);
+size_t lc_xhttp_end_upload(lc_xhttp *x, uint8_t *out, size_t cap);
 
 /* What one turn of the reader produced. */
 typedef struct {
     const uint8_t *body;     /* response payload, pointing into the caller's buffer */
     size_t         body_len;
     size_t         consumed; /* bytes of input this took */
+    uint32_t       flow_bytes; /* DATA charge, including padding */
 
     /* Frames this client owes an answer to, already written and ready to go out. */
     uint8_t reply[64];

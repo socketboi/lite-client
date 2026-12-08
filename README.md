@@ -125,6 +125,8 @@ logread | grep -E 'lite-client|lc-tunnel'
 
 Replace the example values with your server's configuration. `sni` must be one
 of its REALITY server names. The UUID file is private; do not attach it to issues.
+REALITY also supports a file-backed SNI for updates affecting only new TLS dials,
+without a service restart; see [`sni_file`](docs/CONFIG.md).
 For Hysteria, use the Hysteria-enabled package and the
 [Hysteria configuration example](docs/CONFIG.md).
 

@@ -1,0 +1,22 @@
+{
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "Example REALITY",
+      "server": "node.example",
+      "server_port": 443,
+      "uuid": "00000000-0000-4000-8000-000000000001",
+      "flow": "xtls-rprx-vision",
+      "tls": {
+        "enabled": true,
+        "server_name": "tls.example",
+        "utls": {"enabled": true, "fingerprint": "firefox"},
+        "reality": {
+          "enabled": true,
+          "public_key": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "short_id": "0123abcd"
+        }
+      }
+    }
+  ]
+}

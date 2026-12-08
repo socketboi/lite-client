@@ -13,7 +13,7 @@ import struct
 import subprocess
 import tarfile
 
-from check_apk import package_version, sdk_target
+from check_apk import CREDENTIALS, package_version, sdk_target
 
 
 def main():
@@ -35,7 +35,7 @@ def main():
     source = Path(__file__).resolve().parents[2]
     version = package_version(source, args.package_build)
     output.mkdir(parents=True, exist_ok=False)
-    credentials = {'/etc/lite-client/' + name for name in ('uuid', 'auth', 'obfs')}
+    credentials = {'/etc/lite-client/' + name for name in CREDENTIALS}
     configuration = {'/etc/config/lite-client'}
     receipts = []
     for name, planes in (('lite-client', ['reality']),

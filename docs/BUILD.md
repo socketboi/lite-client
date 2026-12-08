@@ -368,6 +368,8 @@ hooks, with an internal LAN/backend namespace pair. There are no external NICs,
 host network capabilities or production endpoints. The SDK must be the matching
 **x86-64** SDK named and hashed in that manifest; MIPS packages cannot run in
 this guest. Build both package variants with that SDK first.
+For packages built with `LC_PACKAGE_BUILD`, pass the same value to
+`vm-service-bundle` to select that exact build.
 
 Inside the documented build environment, with a populated offline Go module
 cache and a writable private output mount:

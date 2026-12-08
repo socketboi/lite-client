@@ -781,6 +781,8 @@ typedef struct {
     uint16_t node_port;
 
     int handshake_done;
+    /* Optional interface constraint for one-shot path measurements. */
+    const char *bind_device;
     int closed;
     /* Ends without a CONNECTION_CLOSE: an idle timeout, or a handshake given up on by the clock.
      * That is how quic-go ends a connection for a timeout: the handshake and idle timeouts reach

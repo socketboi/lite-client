@@ -103,6 +103,13 @@ int main(void)
            n == sizeof bare_keep && memcmp(got, bare_keep, n) == 0,
        "and an unaddressed Keep frame is status and option, nothing more");
 
+    ok(lc_xudp_wrap_sing_box(1, "1.1.1.1", 53, (const uint8_t *)"abc", 3, got, sizeof got, &n) == 0 &&
+           n == sizeof bare_new && memcmp(got, bare_new, n) == 0,
+       "sing-box New carries the destination and no global id");
+    ok(lc_xudp_wrap_sing_box(0, "1.1.1.1", 53, (const uint8_t *)"hi", 2, got, sizeof got, &n) == 0 &&
+           n == sizeof want_keep && memcmp(got, want_keep, n) == 0,
+       "sing-box Keep carries the destination even for a fixed listener");
+
     /* A name travels as a name, and the length byte belongs to the domain form only. */
     ok(lc_xudp_wrap(1, "example.com", 443, NULL, (const uint8_t *)"x", 1, got, sizeof got, &n) == 0 &&
            got[6] == 0x02u && got[7] == 0x01u && got[8] == 0xbbu && got[9] == LC_VLESS_ADDR_DOMAIN &&

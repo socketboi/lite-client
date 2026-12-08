@@ -63,8 +63,8 @@ def main():
 . "$TEST_INIT"
 logger() { printf '%s\n' "$*" >&2; }
 ip() {
-    if [ "$TEST_FAULT" = route ] && [ "$*" = "route add local default dev lo table 104" ]; then
-        "$TEST_IP" route add local default dev lc_missing table 104
+    if [ "$TEST_FAULT" = route ] && [ "$*" = "-4 route replace local default dev lo table 104" ]; then
+        "$TEST_IP" -4 route replace local default dev lc_missing table 104
     else
         "$TEST_IP" "$@"
     fi

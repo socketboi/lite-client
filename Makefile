@@ -976,6 +976,10 @@ dl/$(AARCH64_SDK_NAME).tar.zst:
 sdk-fetch-aarch64: dl/$(AARCH64_SDK_NAME).tar.zst
 	@echo "$(AARCH64_SDK_SHA256)  $<" | sha256sum -c -
 
+.PHONY: check-xray-apk
+check-xray-apk: sdk-fetch-aarch64
+	sh package-xray/check-openwrt.sh "$(abspath dl/$(AARCH64_SDK_NAME).tar.zst)"
+
 # ---- the cross toolchains ------------------------------------------------------
 #
 # check-device and check-arm64 refuse to pass without them, and until 2026-09-24 nothing said where
@@ -1983,7 +1987,7 @@ vm-service-bundle:
 	@mkdir -p "$(BUILD)"
 	CGO_ENABLED=0 $(GO127) build -o "$(abspath $(BUILD)/vm-service-peer)" test/rules/service-peer.go
 	cd vendor/Xray-core && CGO_ENABLED=0 $(GO127) build -mod=readonly -o "$(abspath $(BUILD)/vm-service-xray)" ./main
-	$(PYTHON) test/rules/prepare_service_vm.py --sdk "$(SDK_DIR)" --output "$(VM_SERVICE_BUNDLE)" --peer "$(abspath $(BUILD)/vm-service-peer)" --xray "$(abspath $(BUILD)/vm-service-xray)"
+	$(PYTHON) test/rules/prepare_service_vm.py --sdk "$(SDK_DIR)" --output "$(VM_SERVICE_BUNDLE)" --peer "$(abspath $(BUILD)/vm-service-peer)" --xray "$(abspath $(BUILD)/vm-service-xray)" --package-build "$(LC_PACKAGE_BUILD)"
 
 check-vm-service:
 	$(PYTHON) test/rules/run_service_vm.py --cache "$(VM_CACHE)" --bundle "$(VM_SERVICE_BUNDLE)" --output "$(abspath $(BUILD)/vm-service)" --expected-release "$(OPENWRT_RELEASE)"
@@ -2128,7 +2132,7 @@ check-pend:
 	[ -z "$$miss" ] || { echo "$$miss" | sed 's/^/  FAIL  opens a stream and never writes the request: /'; exit 1; }; \
 	awk "$$scan"' /^[ \t]+.*udp_pump\(/{if (fn ~ /^static int request_start\(/) ok=1} END{exit !ok}' $$f \
 	    || { echo "  FAIL  request_start no longer hands a datagram session to udp_pump"; exit 1; }; \
-	stray=$$(awk "$$scan"' /^[ \t]+.*lc_vless_request(_udp)?\(/{if (fn !~ /^static int request_header\(/) print fn}' $$f); \
+	stray=$$(awk "$$scan"' /^[ \t]+.*lc_vless_request(_udp(_plain)?)?\(/{if (fn !~ /^static int request_header\(/) print fn}' $$f); \
 	[ -z "$$stray" ] || { echo "$$stray" | sed 's/^/  FAIL  builds a VLESS request outside request_header: /'; exit 1; }; \
 	echo "  ok    every path that opens a stream writes the request with what the client already said"
 
@@ -2772,7 +2776,7 @@ $(BUILD)/test-xhttp: test/h2/test_xhttp.c src/h2/xhttp.c src/h2/frame.c src/h2/h
                      src/reality/browser.c src/quic/gorand.c \
                      $(BUILD)/gen/hpack_static.h $(BUILD)/gen/nghttp2/nghttp2ver.h $(NGHTTP2_OBJ)
 	@mkdir -p $(dir $@)
-	$(CC) $(TEST_CFLAGS) $(NGHTTP2_INC) -o $@ $(SOURCES)
+	$(CC) $(TEST_CFLAGS) $(NGHTTP2_INC) -Wl,--wrap=lc_pad_draw -o $@ $(SOURCES)
 
 XFETCH_SRC = src/cmd/lc-xfetch/main.c
 XFETCH_OBJ = $(XFETCH_SRC:%.c=$(BUILD)/%.o)

@@ -35,7 +35,7 @@ def analyze(console, plan, restored=False):
                  'reenabled', 'invalid', 'config-recovered', 'tcp-only', 'worker-gap', 'tcp-recovered',
                  'udp-restored', 'occupied', 'bind-recovered', 'stopped'])
     assert list(states) == expected, list(states)
-    inactive = {'disabled', 'invalid', 'stopped'}
+    inactive = {'disabled', 'stopped'}
     old = {'old-running', 'respawn', 'four-workers', 'four-respawn'}
     for label, state in states.items():
         nft = [v for item in state['nft']['nftables'] for v in item.values()
@@ -45,6 +45,9 @@ def analyze(console, plan, restored=False):
             assert not nft and not rules and not state['native'], (label, 'service residue')
             continue
         assert nft and len(rules) == 1, (label, 'interception missing')
+        if label == 'invalid':
+            assert state['pid'] == 0 and not state['native'], (label, 'invalid config left a native instance')
+            continue
         if label == 'occupied':
             continue  # Retry remains supervised and interception stays fail closed.
         sha = plan['old_executable_sha256' if label in old else 'new_executable_sha256']
@@ -111,7 +114,8 @@ def check_backup(blob, credentials):
         sha, name = line.split()
         assert re.fullmatch('[0-9a-f]{64}', sha)
         expected[name.lstrip('/')] = sha
-    assert set(expected) == {'etc/config/lite-client', 'etc/lite-client/uuid', 'etc/lite-client/auth', 'etc/lite-client/obfs'}
+    assert set(expected) == {'etc/config/lite-client', 'etc/lite-client/uuid', 'etc/lite-client/auth',
+                             'etc/lite-client/obfs', 'etc/lite-client/sni'}
     found = {}
     with tarfile.open(fileobj=io.BytesIO(blob), mode='r:gz') as archive:
         for member in archive:

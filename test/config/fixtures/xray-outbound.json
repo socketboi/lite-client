@@ -1,0 +1,35 @@
+{
+  "remarks": "Example REALITY",
+  "outbounds": [
+    {
+      "tag": "example",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "node.example",
+            "port": 443,
+            "users": [
+              {
+                "id": "00000000-0000-4000-8000-000000000001",
+                "encryption": "none",
+                "flow": "xtls-rprx-vision"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "tcpSettings": {},
+        "realitySettings": {
+          "fingerprint": "firefox",
+          "serverName": "tls.example",
+          "publicKey": "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",
+          "shortId": "0123abcd"
+        }
+      }
+    }
+  ]
+}

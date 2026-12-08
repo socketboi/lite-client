@@ -15,12 +15,16 @@ concurrency:
 
 jobs:
   xray-json:
-    name: Xray JSON runtime
+    name: Xray JSON runtime and OpenWrt APK
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential ca-certificates curl file gawk gettext git libncurses-dev libssl-dev openssl python3 qemu-user rsync time unzip util-linux wget zstd
       - run: sh package-xray/check-runtime.sh
+      - run: make check-xray-apk
 
   # The whole gate, exactly as a contributor runs it. Nothing is left out for CI: check-device and
   # check-arm64 need the OpenWrt toolchains and the link stubs, and the prepare action makes both

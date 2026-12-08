@@ -75,8 +75,9 @@ def boot(manifest,cache,output,memory=256,timeout=120):
 
 
 def analyze(states):
-    expected=['baseline','tcp','tcp-clean','tcp-udp','repeat','external','all-clean','nft-failure']
+    expected=['baseline','tcp','tcp-clean','tcp-udp','repeat','xhttp','xhttp-repeat','xhttp-rejected','external','all-clean','nft-failure']
     assert list(states)==expected,list(states)
+    assert states['xhttp-rejected']==states['xhttp-repeat'], 'failed batch changed the existing XHTTP policy'
 
     def marked(rule,mark):
         value=rule.get('fwmark',0)
@@ -108,13 +109,36 @@ def analyze(states):
         nft_rules=[item['rule'] for item in owned if 'rule' in item]
         expressions=[expr for rule in nft_rules for expr in rule['expr']]
         ports=[expr['tproxy']['port'] for expr in expressions if 'tproxy' in expr]
-        assert sorted(ports)==([] if label=='external' else [19099] if label=='tcp' else [19098,19098,19099,19099]),label
+        expected_ports={'external': [], 'tcp': [19099], **{key:[19099,19099] for key in expected if key.startswith('xhttp')}}
+        assert sorted(ports)==expected_ports.get(label,[19098,19098,19099,19099]),label
+        for index,rule in enumerate(nft_rules):
+            if any('tproxy' in expr for expr in rule['expr']):
+                guard=nft_rules[index+1]['expr']
+                assert any('drop' in expr for expr in guard),label
+                assert [e for e in rule['expr'] if 'match' in e]==[e for e in guard if 'match' in e],label
         sockets=[e['match']['left']['socket'] for e in expressions
                  if 'match' in e and isinstance(e['match'].get('left'),dict) and 'socket' in e['match']['left']]
         assert len(sockets)==1 and all(s['key']=='transparent' for s in sockets),label
         marks=[expr['mangle'] for expr in expressions if 'mangle' in expr]
         assert len(marks)==len(sockets)+len(ports) and all(
             m['key']=={'meta':{'key':'mark'}} and m['value']=={'|':[{'meta':{'key':'mark'}},0x1000000]} for m in marks),label
+        if label.startswith('xhttp'):
+            node_exemption=next(index for index,rule in enumerate(nft_rules)
+                                if any('return' in expr for expr in rule['expr']))
+            drops=[rule['expr'] for rule in nft_rules[:node_exemption]
+                   if any('drop' in expr for expr in rule['expr'])]
+            assert len(drops)==2,label
+            sources=[]
+            for exprs in drops:
+                payloads={}
+                for expr in exprs:
+                    match=expr.get('match',{})
+                    payload=match.get('left',{}).get('payload',{})
+                    if payload:
+                        payloads[payload['protocol'],payload['field']]=match['right']
+                assert payloads['udp','dport']==443,label
+                sources.append(payloads['ip','saddr'])
+            assert '192.0.2.7' in sources and {'prefix':{'addr':'198.51.100.0','len':24}} in sources,label
         if label=='external':
             assert any(e.get('match',{}).get('left',{}).get('payload',{}).get('protocol')=='ip6'
                        and e['match']['right']=='2001:db8::7' for e in expressions),label

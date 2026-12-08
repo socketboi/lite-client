@@ -50,9 +50,8 @@ serves the site it masquerades as, and the client then does what Xray does: it v
 certificate chain and hostname against the router's CA bundle and fetches pages like a browser would
 (the "spider", `src/reality/spider.c`).
 
-There is also an XHTTP (HTTP/2) transport for the same outbound, exercised by `lc-xfetch` and not
-wired into the tunnel. Vision cannot work over it: the inner TLS records sit inside HTTP/2 frames
-where the filter cannot see them.
+The same outbound can use XHTTP `stream-one` over HTTP/2 in `lc-xfetch` and
+`lc-tunnel`. This transport carries VLESS TCP without Vision.
 
 **Hysteria2 over QUIC.** A QUIC transport built on ngtcp2 and nghttp3, with this project's own crypto
 backend in place of OpenSSL's; HTTP/3 authentication; the server's Brutal congestion control towards

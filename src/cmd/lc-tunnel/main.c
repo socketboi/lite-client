@@ -65,6 +65,7 @@
 #include "reality/spider.h"
 #include "reality/paths.h"
 #include "h2/frame.h"
+#include "h2/xhttp.h"
 /* Generated: which commit this binary was built from. See $(BUILD)/gen/version.h in the Makefile,
  * and the comment there for why it is a header and not a -D on the command line. */
 #include "version.h"
@@ -1081,9 +1082,25 @@ typedef struct {
     size_t   cr_left;      /* record bytes it still expects */
 } vision_mb;
 
+/* A record may only contain part of a frame. Hold at most one frame and the last TLS read. */
+#define XHTTP_RX_CAP (LC_H2_MAX_READ_FRAME + LC_H2_HEADER + LC_REC_MAX_PLAINTEXT)
+#define XHTTP_CONTROL_ROOM 256u
+
+typedef struct xhttp_io {
+    lc_xhttp       h2;
+    lc_xhttp_event event;
+    uint8_t       *input;
+    size_t         input_len, input_cap, body_at;
+    uint8_t        output[READ_CHUNK + UP_REQUEST_HEADER_MAX];
+    size_t         output_len, output_at;
+} xhttp_io;
+
+static const char *xhttp_path;
+
 typedef struct session {
     endpoint lan_tag;
     endpoint up_tag;
+    struct xhttp_io *xhttp;
 
     /* Datagrams instead of a stream. The differences are small but they are everywhere: there is no
      * accepted socket to own, the client is an address on a shared socket rather than a connection,
@@ -1091,10 +1108,9 @@ typedef struct session {
      * everything simply stops speaking, and the only way to know it is finished is that it has been
      * quiet for a while. */
     int                     is_udp;
-    /* A datagram session carried as command 0x02 rather than xudp: no Vision flow and a first
-     * datagram for port 53 or 443 — see lc_vless_request_udp_plain. Decided once, by the datagram that
-     * made the session, as the reference's Dispatch decides it by the first packet's destination. */
+    /* Command 0x02, selected when the datagram session is created. */
     int                     plain_udp;
+    int                     sing_box_xudp;
     /* Its datagrams carry no address of their own: the listener is not transparent, the one
      * destination is the configured one — see lc_xudp_wrap_unaddressed. */
     int                     udp_unaddressed;
@@ -1273,6 +1289,8 @@ typedef struct session {
     /* The server name the handshake used, borrowed like the two above. Needed after the handshake
      * only on the path where it failed: the spider addresses its request to it. */
     const char    *sni;
+    /* File-backed SNI belongs to this handshake, including its detached spider. */
+    char          *owned_sni;
 
     int vless_header_seen;
     /* What of the response header has arrived — see lc_vless_response_feed. */
@@ -1867,6 +1885,7 @@ static void accept_resume(lc_loop *loop, int listen_fd, int shared, uint64_t now
  * life. */
 typedef struct {
     lc_qconn c;
+    char     tls_sni[254]; /* The QUIC adapter borrows this for the life of the link. */
     int      up;   /* connected and authenticated */
     int      udp;  /* the node said it would relay datagrams for us */
     int      fd;   /* what the loop is watching, so it can be dropped when the connection is remade */
@@ -2597,6 +2616,19 @@ static void session_finish(lc_loop *l, session *s)
     }
     lc_client_hs_free(s->hs);
     s->hs = NULL;
+    free(s->owned_sni);
+    s->owned_sni = NULL;
+    s->sni = NULL;
+    if (s->xhttp != NULL) {
+        lc_xhttp_free(&s->xhttp->h2);
+        if (s->xhttp->input != NULL) {
+            lc_wipe(s->xhttp->input, s->xhttp->input_len);
+            free(s->xhttp->input);
+        }
+        lc_wipe(s->xhttp->output, sizeof s->xhttp->output);
+        free(s->xhttp);
+        s->xhttp = NULL;
+    }
     lc_client_free(&s->cl);
     lc_post_free(&s->post);
     if (s->rx != s->rx_small) {
@@ -3309,6 +3341,9 @@ static int udp_frame_at(session *s, size_t off, int first, size_t *frame_len, si
         *frame_len = *payload_len + 2u;
         return 0;
     }
+    if (s->sing_box_xudp)
+        return lc_xudp_wrap_sing_box(first, host, port, data, *payload_len, udp_frame,
+                                     sizeof udp_frame, frame_len);
     if (s->udp_unaddressed)
         return lc_xudp_wrap_unaddressed(first, host, port, data, *payload_len, udp_frame,
                                         sizeof udp_frame, frame_len);
@@ -3316,7 +3351,7 @@ static int udp_frame_at(session *s, size_t off, int first, size_t *frame_len, si
                         sizeof udp_frame, frame_len);
 }
 
-static int request_header(session *s, bufw *bw);
+static int request_buffer_header(session *s, bufw *bw);
 
 /* Takes everything pend_q holds as one write and writes it, for as long as the queue towards the node
  * has room for the worst a buffer can become; comes back to it when the socket drains. While the
@@ -3339,7 +3374,7 @@ static int udp_pump(session *s)
                 act_update(s);
             if (s->request_due) {
                 s->pend_q->request.len = 0;
-                if (request_header(s, &s->pend_q->request) != 0)
+                if (request_buffer_header(s, &s->pend_q->request) != 0)
                     return -1;
             }
             if (s->use_vision) {
@@ -3504,6 +3539,142 @@ static int tls_write(session *s, const uint8_t *payload, size_t len)
 {
     size_t offset = 0;
     return tls_write_progress(s, payload, len, &offset, 0);
+}
+
+static int vless_payload(session *s, const uint8_t **p, size_t *n)
+{
+    if (s->vless_header_seen)
+        return 0;
+    size_t took = 0;
+    int result = lc_vless_response_feed(&s->vresp, *p, *n, &took);
+    if (result < 0)
+        return -1;
+    *p += took;
+    *n -= took;
+    s->vless_header_seen = result == 1;
+    return 0;
+}
+
+/* Has the write queue room for the SETTINGS/PING reply and both WINDOW_UPDATE records? */
+static int xhttp_control_ready(session *s)
+{
+    return s->ku_owed == 0u && q_room(&s->to_up) >= XHTTP_CONTROL_ROOM;
+}
+
+static int xhttp_upload(session *s)
+{
+    xhttp_io *x = s->xhttp;
+    while (x->output_at < x->output_len && s->ku_owed == 0u &&
+           q_room(&s->to_up) >= UP_WORST_FIRST_WRITE + XHTTP_CONTROL_ROOM) {
+        uint8_t frame[LC_H2_HEADER + sizeof x->output];
+        size_t carried = 0;
+        size_t n = lc_xhttp_data(&x->h2, x->output_len - x->output_at, frame, sizeof frame, &carried);
+        if (n == 0u)
+            break;
+        memcpy(frame + n, x->output + x->output_at, carried);
+        int result = tls_write(s, frame, n + carried);
+        lc_wipe(frame, n + carried);
+        if (result != 0)
+            return -1;
+        lc_wipe(x->output + x->output_at, carried);
+        x->output_at += carried;
+    }
+    if (x->output_at == x->output_len)
+        x->output_at = x->output_len = 0u;
+    if (s->lan_eof && !s->request_due && x->output_len == 0u && !x->h2.upload_ended &&
+        xhttp_control_ready(s)) {
+        uint8_t frame[LC_H2_HEADER];
+        size_t n = lc_xhttp_end_upload(&x->h2, frame, sizeof frame);
+        if (n == 0u || tls_write(s, frame, n) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* Deliver a DATA frame in queue-sized pieces. An event referring to input is retained until all
+ * bytes are consumed, so another TLS record cannot invalidate its pointers. */
+static int xhttp_drain(session *s)
+{
+    xhttp_io *x = s->xhttp;
+    lc_xhttp_event *event = &x->event;
+    while (x->input_len > 0u) {
+        if (!xhttp_control_ready(s))
+            break;
+        if (event->consumed == 0u) {
+            int result = lc_xhttp_read(&x->h2, x->input, x->input_len, event);
+            if (result < 0) {
+                if (x->h2.status >= 200 && x->h2.status != 200)
+                    note("XHTTP rejected by node: HTTP %d", x->h2.status);
+                else
+                    note("invalid XHTTP response frame");
+                return -1;
+            }
+            if (result == 0)
+                break;
+            if (event->reply_len != 0u && tls_write(s, event->reply, event->reply_len) != 0)
+                return -1;
+            if (event->body_len != 0u && vless_payload(s, &event->body, &event->body_len) != 0)
+                return -1;
+        }
+
+        size_t left = event->body_len - x->body_at;
+        if (left > 0u) {
+            size_t room = q_room(&s->to_lan);
+            if (room == 0u)
+                break;
+            size_t take = left < room ? left : room;
+            if (q_push(&s->to_lan, event->body + x->body_at, take) != 0 ||
+                q_flush(&s->to_lan, s->lan_fd) != 0)
+                return -1;
+            act_update(s);
+            x->body_at += take;
+            if (x->body_at < event->body_len)
+                continue;
+        }
+
+        if (event->flow_bytes != 0u && !x->h2.ended) {
+            uint8_t credit[2u * (LC_H2_HEADER + 4u)];
+            size_t n = lc_xhttp_credit(&x->h2, event->flow_bytes, credit, sizeof credit);
+            if (n != 0u && tls_write(s, credit, n) != 0)
+                return -1;
+        }
+        x->input_len -= event->consumed;
+        memmove(x->input, x->input + event->consumed, x->input_len);
+        lc_wipe(x->input + x->input_len, event->consumed);
+        x->body_at = 0u;
+        event->consumed = 0u;
+        if (x->h2.ended && !s->vless_header_seen)
+            return -1;
+    }
+    return xhttp_upload(s);
+}
+
+static int xhttp_receive(session *s, const uint8_t *data, size_t len)
+{
+    xhttp_io *x = s->xhttp;
+    size_t need = x->input_len + len;
+    if (need > XHTTP_RX_CAP || x->event.consumed != 0u)
+        return -1;
+    if (need > x->input_cap) {
+        size_t cap = x->input_cap == 0u ? LC_REC_MAX_PLAINTEXT : x->input_cap * 2u;
+        if (cap < need)
+            cap = need;
+        if (cap > XHTTP_RX_CAP)
+            cap = XHTTP_RX_CAP;
+        uint8_t *input = malloc(cap);
+        if (input == NULL)
+            return own_failure(s);
+        if (x->input != NULL) {
+            memcpy(input, x->input, x->input_len);
+            lc_wipe(x->input, x->input_len);
+            free(x->input);
+        }
+        x->input = input;
+        x->input_cap = cap;
+    }
+    memcpy(x->input + x->input_len, data, len);
+    x->input_len = need;
+    return xhttp_drain(s);
 }
 
 #if LC_SPIDER_PROFILE
@@ -3854,19 +4025,23 @@ static int spider_after(session *s, int rc)
     return 0;
 }
 
-/* The VLESS request header, into the request's buffered write. For a datagram session the request is
- * the Mux form xudp rides on; see lc_vless_request_udp. */
-static int request_header(session *s, bufw *bw)
+/* Build the same VLESS header for a TLS buffer or an XHTTP DATA payload. */
+static int request_header(const session *s, uint8_t *hdr, size_t cap, size_t *len)
+{
+    if (s->plain_udp)
+        return lc_vless_request_udp_plain(s->uuid, s->flow, s->target_host, s->target_port, hdr, cap, len);
+    if (s->is_udp)
+        return lc_vless_request_udp(s->uuid, s->flow, s->target_host, s->target_port, hdr, cap, len);
+    return lc_vless_request(s->uuid, s->flow, s->target_host, s->target_port, hdr, cap, len);
+}
+
+static int request_buffer_header(session *s, bufw *bw)
 {
     uint8_t hdr[UP_REQUEST_HEADER_MAX];
-    size_t  hdr_len = 0;
-    int     rc = s->plain_udp ? lc_vless_request_udp_plain(s->uuid, s->flow, s->target_host,
-                                                       s->target_port, hdr, sizeof hdr, &hdr_len)
-                 : s->is_udp  ? lc_vless_request_udp(s->uuid, s->flow, s->target_host, s->target_port,
-                                                     hdr, sizeof hdr, &hdr_len)
-                           : lc_vless_request(s->uuid, s->flow, s->target_host, s->target_port,
-                                              hdr, sizeof hdr, &hdr_len);
-    return rc != 0 ? -1 : bufw_write(s, bw, hdr, hdr_len);
+    size_t len = 0;
+    if (request_header(s, hdr, sizeof hdr, &len) != 0)
+        return -1;
+    return bufw_write(s, bw, hdr, len);
 }
 
 /* THE REQUEST, WITH THE CLIENT'S FIRST BYTES IN THE SAME WRITE — or alone, once it has waited as long
@@ -3905,9 +4080,21 @@ static int request_header(session *s, bufw *bw)
  * of it. */
 static int request_write(session *s, const uint8_t *payload, size_t len)
 {
+    if (s->xhttp != NULL) {
+        xhttp_io *x = s->xhttp;
+        size_t header = 0;
+        if (request_header(s, x->output, UP_REQUEST_HEADER_MAX, &header) != 0 ||
+            len > sizeof x->output - header)
+            return -1;
+        if (len != 0u)
+            memcpy(x->output + header, payload, len);
+        x->output_len = header + len;
+        s->request_due = 0;
+        return xhttp_upload(s);
+    }
     bufw *bw = &request_buf;
     bw->len = 0;
-    if (request_header(s, bw) != 0)
+    if (request_buffer_header(s, bw) != 0)
         return -1;
 
     /* A datagram session's first datagram is written by udp_pump, with this header in front of it. */
@@ -3938,13 +4125,39 @@ static int request_read(session *s)
 {
     uint8_t buf[READ_CHUNK];
     ssize_t got = read(s->lan_fd, buf, sizeof buf);
-    if (got == (ssize_t)sizeof buf)
+    if (got == (ssize_t)sizeof buf && s->xhttp == NULL)
         rv_adjust(s, 1u);
-    if (got > 0)
+    if (got > 0) {
+        if (s->xhttp != NULL)
+            act_update(s);
         return request_write(s, buf, (size_t)got);
+    }
+    if (got == 0 && s->xhttp != NULL) {
+        s->lan_eof = 1;
+        return request_write(s, NULL, 0u);
+    }
     if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
         return 0;
     return -1;
+}
+
+static int xhttp_lan_read(session *s)
+{
+    xhttp_io *x = s->xhttp;
+    if (x->output_len != 0u || s->lan_eof)
+        return 0;
+    ssize_t n = read(s->lan_fd, x->output, READ_CHUNK);
+    if (n > 0) {
+        x->output_len = (size_t)n;
+        act_update(s);
+    } else if (n == 0) {
+        s->lan_eof = 1;
+    } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return 0;
+    } else {
+        return -1;
+    }
+    return xhttp_upload(s);
 }
 
 /* The tunnel is up: the request waits for the client, for at most REQUEST_WAIT_MS. A datagram session
@@ -3972,7 +4185,7 @@ static int request_read(session *s)
  * uses TCP, which is what happens on a network that drops QUIC. */
 static int udp443_refused(const session *s)
 {
-    return s->is_udp && s->target_port == 443u && s->use_vision &&
+    return s->is_udp && !s->sing_box_xudp && s->target_port == 443u && s->use_vision &&
            !lc_vless_flow_allows_udp443(s->flow);
 }
 
@@ -3986,6 +4199,16 @@ static int request_start(session *s)
     act_set(s, CONNECTION_IDLE_MS);
     s->request_due = 1;
     s->request_by = lc_now_ms() + REQUEST_WAIT_MS;
+    if (xhttp_path != NULL) {
+        /* Each admitted connection owns its HTTP/2 session. DIVERGES: X1. */
+        s->xhttp = calloc(1, sizeof *s->xhttp);
+        if (s->xhttp == NULL)
+            return own_failure(s);
+        uint8_t opening[LC_XHTTP_OPEN_MAX];
+        long n = lc_xhttp_open(&s->xhttp->h2, s->sni, xhttp_path, opening, sizeof opening);
+        if (n < 0 || tls_write(s, opening, (size_t)n) != 0)
+            return -1;
+    }
     if (s->is_udp)
         return udp_pump(s);
     return request_read(s);
@@ -4473,24 +4696,15 @@ static int deliver_record(session *s, const uint8_t *rec, size_t rec_len)
     rc = 0;
 
     if (inner == LC_REC_APPLICATION_DATA && plain_len > 0) {
+        if (s->xhttp != NULL) {
+            rc = xhttp_receive(s, plain, plain_len);
+            goto out;
+        }
         const uint8_t *body_p = plain;
         size_t         body_n = plain_len;
-
-        if (!s->vless_header_seen) {
-            /* From the stream, as DecodeResponseHeader reads it: across records, and with the
-             * addons unmarshalled — a refusal there ends the session as the reference's error ends
-             * its Process. ⚠️ UNTIL 2026-09-27 the whole header had to be in the first record and
-             * the addons were stepped over unread. */
-            size_t vh = 0;
-            int    hr = lc_vless_response_feed(&s->vresp, plain, plain_len, &vh);
-            if (hr < 0) {
-                rc = -1;
-                goto out;
-            }
-            body_p += vh;
-            body_n -= vh;
-            if (hr == 1)
-                s->vless_header_seen = 1;
+        if (vless_payload(s, &body_p, &body_n) != 0) {
+            rc = -1;
+            goto out;
         }
 
         uint8_t *un = scratch.unpadded;
@@ -4830,6 +5044,8 @@ static int records_ready(session *s)
          * it has to hold for the second record of a read as much as for the first. */
         if (q_room(&s->to_lan) < LC_REC_MAX_PLAINTEXT)
             break;
+        if (s->xhttp != NULL && (s->xhttp->event.consumed != 0u || !xhttp_control_ready(s)))
+            break;
 
         /* The whole records this read holds, handed to the other cores once, before the first of
          * them is opened here. DIVERGES: O3. */
@@ -4852,7 +5068,7 @@ static int records_ready(session *s)
          * ends (see the read of the node's side in the loop). Answered with up_eof alone, a node
          * that said close_notify first was left with a connection held open that the reference
          * closes at once — the nodealert stand's `close`. */
-        if (dr == NODE_CLOSED && !s->vless_header_seen) {
+        if (dr == NODE_CLOSED && (!s->vless_header_seen || (s->xhttp != NULL && !s->xhttp->h2.ended))) {
             rc = -1;
             break;
         }
@@ -5009,6 +5225,18 @@ static int session_rearm(lc_loop *l, session *s)
         break;
 
     case ST_OPEN:
+        if (s->xhttp != NULL) {
+            if (!s->lan_eof && s->xhttp->output_len == 0u)
+                lan |= LC_EV_READ;
+            if (q_pending(&s->to_lan) != 0u)
+                lan |= LC_EV_WRITE;
+            if (q_pending(&s->to_up) != 0u)
+                up |= LC_EV_WRITE;
+            if (!s->up_eof && s->xhttp->event.consumed == 0u && xhttp_control_ready(s) &&
+                q_room(&s->to_lan) >= LC_REC_MAX_PLAINTEXT)
+                up |= LC_EV_READ;
+            break;
+        }
         /* UP_WORST_PER_READ, not a round allowance — see the arithmetic where it is defined. The
          * read that completes the request carries the header in front of it, and none is taken while
          * the last one is still being written (up_n), or while a KeyUpdate's answer waits for room —
@@ -5219,6 +5447,27 @@ static int direct_pump(session *s, int readable)
  * which main has then parsed into the lc_resolved every dial is handed. */
 static const char *node_name;
 static uint16_t    node_name_port;
+/* Explicit @FILE input: a fresh snapshot per dial, never a mutation of a live TLS session. */
+static const char *runtime_sni_spec;
+
+/* DIVERGES: O10. Each new QUIC connection snapshots one SNI/pin pair. */
+static int hy_read_tls(const char *spec, char sni[254], uint8_t pin[32])
+{
+    char identity[321];
+    if (lc_read_secret(spec, identity, sizeof identity) != 0)
+        return -1;
+    char *digest = strchr(identity, ' ');
+    if (digest == NULL)
+        return -1;
+    *digest++ = '\0';
+    size_t length = strlen(identity);
+    if (length == 0 || length >= 254 ||
+        strspn(identity, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-.") != length ||
+        lc_from_hex(digest, pin, 32) != 0)
+        return -1;
+    memcpy(sni, identity, length + 1);
+    return 0;
+}
 
 static int dial_node(lc_loop *loop, session *s, const uint8_t *table, size_t table_len,
                      const char *sni, const lc_reality_config *reality,
@@ -5287,6 +5536,24 @@ static int dial_node(lc_loop *loop, session *s, const uint8_t *table, size_t tab
                      const lc_resolved *node_addr)
 {
     s->dial_try++;
+    if (runtime_sni_spec != NULL) {
+        char name[256];
+        int rc = lc_read_secret(runtime_sni_spec, name, sizeof name);
+        if (rc != 0 || !lc_hello_sni_ok(name)) {
+            note("cannot read runtime SNI: %s", rc != 0 ? lc_secret_why(rc) : lc_hello_why(LC_HELLO_BAD_SNI));
+            return -1;
+        }
+        if (xhttp_path != NULL && !lc_xhttp_host_supported(name)) {
+            note("runtime XHTTP SNI exceeds the DNS name size limit");
+            return -1;
+        }
+        char *next = strdup(name);
+        if (next == NULL)
+            return -1;
+        free(s->owned_sni);
+        s->owned_sni = next;
+        s->sni = sni = next;
+    }
     s->st = ST_CONNECTING;
     s->deadline = lc_now_ms() + CONNECT_ATTEMPT_MS;
     /* A new attempt is a new tls.Conn, and its record-size schedule starts from nothing. */
@@ -5655,6 +5922,9 @@ static void pool_serve(lc_loop *loop, session *s, session *w)
     s->lan_fd = w->lan_fd;
     w->lan_fd = -1;
     s->is_udp = w->is_udp;
+    s->plain_udp = w->plain_udp;
+    s->sing_box_xudp = w->sing_box_xudp;
+    s->udp_unaddressed = w->udp_unaddressed;
     s->peer = w->peer;
     s->peer_len = w->peer_len;
     memcpy(s->global_id, w->global_id, sizeof s->global_id);
@@ -6010,8 +6280,18 @@ static int hy_connect(lc_loop *loop)
     if (hy.plain)
         lc_qconn_chrome_off(&hy.link->c);
 
-    if (lc_qconn_open(&hy.link->c, hy.node, hy.port, hy.sni, hy.obfs[0] != '\0' ? hy.obfs : NULL,
-                      hy.have_pin ? hy.pin : NULL) != 0) {
+    const char *sni = hy.sni;
+    const uint8_t *pin = hy.have_pin ? hy.pin : NULL;
+    uint8_t next_pin[32];
+    if (sni[0] == '@') {
+        if (hy_read_tls(sni, hy.link->tls_sni, next_pin) != 0) {
+            note("cannot read Hysteria TLS identity");
+            return -1;
+        }
+        sni = hy.link->tls_sni;
+        pin = next_pin;
+    }
+    if (lc_qconn_open(&hy.link->c, hy.node, hy.port, sni, hy.obfs[0] != '\0' ? hy.obfs : NULL, pin) != 0) {
         /* ⚠️ AND IT COUNTS ON THIS PLANE TOO, or the number would mean one thing on REALITY and
          * nothing at all here. `dial_failed` was added to separate a node that fails FAST from one
          * that hangs, and the separation has to be the same separation on both planes: this is an
@@ -7301,20 +7581,16 @@ static int hy_wait(int cap)
  * A linear walk over the whole table, once per packet rather than once per byte. The table has no
  * ceiling any more (see `sessions`), so a box carrying thousands of connections pays for it here. */
 static session *udp_session_for(const struct sockaddr_storage *peer, socklen_t len,
-                                const char *host, uint16_t port)
+                                const char *host, uint16_t port, int by_destination)
 {
     for (unsigned i = 0; i < sessions_cap; i++) {
         session *s = sessions[i];
         if (s == NULL || !s->is_udp || s->closing || s->peer_len != len ||
             memcmp(&s->peer, peer, len) != 0)
             continue;
-        if (hy.on) {
-            /* A pair, and a session holds exactly one destination on this plane — so a datagram for
-             * another one belongs to another session, and gets one made for it. */
-            if (s->dests == NULL || s->dest_count != 1u || s->dests[0].port != port ||
-                strcmp(s->dests[0].host, host) != 0)
-                continue;
-        }
+        if (by_destination &&
+            (s->target_port != port || strcmp(s->target_host, host) != 0))
+            continue;
         return s;
     }
     return NULL;
@@ -7705,6 +7981,9 @@ static int advance_handshake(lc_loop *loop, session *s)
             s->post.hand = NULL;
             s->post.hand_len = 0;
             sp->sni = s->sni;
+            sp->owned_sni = s->owned_sni;
+            s->owned_sni = NULL;
+            s->sni = NULL;
             sp->tls_records_sent = s->tls_records_sent;
             sp->tls_bytes_sent = s->tls_bytes_sent;
             sp->st = ST_SPIDER;
@@ -8005,7 +8284,8 @@ static int handshake_read(session *s)
  * ends it. The Hysteria2 plane never reaches here; hy_pump ends its streams. */
 static int session_done(const session *s)
 {
-    return s->hy_h == 0 && s->req_done && s->resp_done;
+    return s->hy_h == 0 && s->req_done && s->resp_done &&
+           (s->xhttp == NULL || q_pending(&s->to_up) == 0u);
 }
 
 static void usage(void)
@@ -8014,7 +8294,9 @@ static void usage(void)
             "usage: lc-tunnel TABLE.fpt NODE PORT SNI PBK SHORTID UUID LISTEN [options]\n"
             "       lc-tunnel -H NODE PORTS SNI AUTH OBFS LISTEN [options]\n"
             "       lc-tunnel --planes            which planes this build carries, one per line\n"
+            "       lc-tunnel --features          supported runtime features, one per line\n"
             "  --check-config                    validate this command without starting a tunnel\n"
+            "  REALITY SNI may be @FILE; new dials read it without restarting existing sessions\n"
             "\n"
             "  AUTH, OBFS and UUID take @FILE as well as a literal; OBFS takes - for none.\n"
             "  PORTS on -H is one port, or ports and ranges as hysteria writes them\n"
@@ -8026,6 +8308,8 @@ static void usage(void)
             "                                   CONNECTIONS between cores, not one download: a\n"
             "                                   single stream stays in one worker.\n"
             "  on the REALITY plane:      -f FLOW\n"
+            "                             --xhttp-path /PATH  HTTP/2 stream-one, TCP without Vision\n"
+            "                             -e plain|xudp  explicit sing-box VLESS UDP encoding\n"
             "                             -P N   Xray's testpre, 0..4, default 0 (off). From the\n"
             "                                    first request on, N connections are kept dialled\n"
             "                                    ahead of need, and every request takes one\n"
@@ -8297,6 +8581,47 @@ static void raise_nofile(void)
     }
 }
 
+#if LC_HYSTERIA && defined(SO_BINDTODEVICE)
+/* A measurement must identify the configured peer without opening a listener
+ * or sending the account password. Local setup failures are inconclusive. */
+static int probe_hysteria(int argc, char **argv)
+{
+    struct in_addr address;
+    uint16_t port;
+    uint8_t pin[LC_QTLS_PIN];
+    char obfs[sizeof hy.obfs] = { 0 };
+    if (argc != 8 || inet_pton(AF_INET, argv[2], &address) != 1 ||
+        lc_port(argv[3], &port) != 0 || !argv[4][0] ||
+        lc_from_hex(argv[5], pin, sizeof pin) != 0 || !argv[6][0] ||
+        (strcmp(argv[7], "-") != 0 &&
+         (argv[7][0] != '@' || lc_read_secret(argv[7], obfs, sizeof obfs) != 0)))
+        return LC_EXIT_CONFIG;
+
+    lc_qconn *connection = calloc(1, sizeof *connection);
+    if (!connection)
+        return LC_EXIT_CONFIG;
+    connection->bind_device = argv[6];
+    int status = LC_EXIT_CONFIG;
+    if (lc_qconn_open(connection, argv[2], port, argv[4], obfs[0] ? obfs : NULL, pin) == 0) {
+        uint64_t deadline = lc_qconn_now_ms() + 5000u;
+        while (!connection->handshake_done && lc_qconn_now_ms() < deadline) {
+            if (lc_qconn_step(connection, 100) <= 0)
+                break;
+        }
+        if (connection->handshake_done && lc_qconn_pinned(connection)) {
+            status = LC_EXIT_OK;
+        } else if (!connection->own_fail) {
+            status = LC_EXIT_FAILED;
+            if (lc_qconn_now_ms() >= deadline)
+                connection->silent = 1;
+        }
+        lc_qconn_close(connection);
+    }
+    free(connection);
+    return status;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     /* Before any socket exists: a write to a peer that has gone must not end the process. */
@@ -8340,6 +8665,20 @@ int main(int argc, char **argv)
      * mean nothing to whichever plane is not in use. */
     if (argc == 2 && strcmp(argv[1], "--planes") == 0)
         planes();
+    if (argc == 2 && strcmp(argv[1], "--features") == 0) {
+        printf("runtime-sni-file\n");
+#if LC_HYSTERIA
+        printf("runtime-hysteria-tls-file\n");
+#endif
+#if LC_HYSTERIA && defined(SO_BINDTODEVICE)
+        printf("probe-hysteria\n");
+#endif
+        return LC_EXIT_OK;
+    }
+#if LC_HYSTERIA && defined(SO_BINDTODEVICE)
+    if (argc >= 2 && strcmp(argv[1], "--probe-hysteria") == 0)
+        return probe_hysteria(argc, argv);
+#endif
 
     /* WHICH BUILD THIS IS, because for a whole day of deploying to a router the answer lived in a
      * checksum and somebody's memory. Five binaries went onto one box by hand; asking it afterwards
@@ -8550,6 +8889,23 @@ int main(int argc, char **argv)
     first_option = 9;
 
 options:;
+    char sni_initial[256];
+    if (sni[0] == '@') {
+        if (hy.on) {
+            if (hy_read_tls(sni, sni_initial, hy.pin) != 0) {
+                fprintf(stderr, "invalid Hysteria TLS identity file\n");
+                return LC_EXIT_CONFIG;
+            }
+        } else {
+            int sni_rc = lc_read_secret(sni, sni_initial, sizeof sni_initial);
+            if (sni_rc != 0) {
+                fprintf(stderr, "cannot read runtime SNI: %s\n", lc_secret_why(sni_rc));
+                return LC_EXIT_CONFIG;
+            }
+            runtime_sni_spec = sni;
+        }
+        sni = sni_initial;
+    }
     /* ⚠️ THE SERVER NAME, JUDGED ONCE FOR BOTH FORMS — and it stands here rather than beside either
      * argument because the first version of this fix guarded only the REALITY branch, which is not
      * the branch the live router runs.
@@ -8570,6 +8926,7 @@ options:;
     const char *fixed_target = NULL;
     const char *flow = NULL;
     const char *udp_spec = NULL;
+    enum { XRAY_UDP, PLAIN_UDP, SING_BOX_XUDP } packet_encoding = XRAY_UDP;
     unsigned    workers = 1;
     int         workers_given = 0;
     int         check_config = 0;
@@ -8590,7 +8947,8 @@ options:;
         int         known = strcmp(opt, "-t") == 0 || strcmp(opt, "-f") == 0 ||
                     strcmp(opt, "-u") == 0 || strcmp(opt, "-r") == 0 || strcmp(opt, "-p") == 0 ||
                     strcmp(opt, "-j") == 0 || strcmp(opt, "-g") == 0 || strcmp(opt, "-w") == 0 ||
-                    strcmp(opt, "-P") == 0 || strcmp(opt, "-c") == 0;
+                    strcmp(opt, "-P") == 0 || strcmp(opt, "-c") == 0 || strcmp(opt, "-e") == 0 ||
+                    strcmp(opt, "--xhttp-path") == 0;
         if (!known) {
             fprintf(stderr, "%s is not an option this understands\n", opt);
             usage();
@@ -8604,7 +8962,8 @@ options:;
          * cause. */
         int for_hy = strcmp(opt, "-r") == 0 || strcmp(opt, "-p") == 0 || strcmp(opt, "-j") == 0 ||
                      strcmp(opt, "-g") == 0 || strcmp(opt, "-c") == 0;
-        int for_reality = strcmp(opt, "-f") == 0 || strcmp(opt, "-P") == 0;
+        int for_reality = strcmp(opt, "-f") == 0 || strcmp(opt, "-P") == 0 || strcmp(opt, "-e") == 0 ||
+                          strcmp(opt, "--xhttp-path") == 0;
         if ((for_hy && !hy.on) || (for_reality && hy.on)) {
             fprintf(stderr, "%s means nothing on the %s plane, and doing nothing quietly is how a"
                             " node ends up unverified\n",
@@ -8619,6 +8978,13 @@ options:;
         const char *val = argv[++i];
         if (strcmp(opt, "-t") == 0)
             fixed_target = val;
+        else if (strcmp(opt, "--xhttp-path") == 0) {
+            if (xhttp_path != NULL || !lc_xhttp_path_supported(val)) {
+                fprintf(stderr, "--xhttp-path requires one absolute path without query or escapes\n");
+                return LC_EXIT_CONFIG;
+            }
+            xhttp_path = val;
+        }
         else if (strcmp(opt, "-f") == 0) {
             /* REFUSED HERE, WHERE THERE IS SOMEBODY TO TELL. This protocol has one flow and the
              * absence of one (vendor/Xray-core/proxy/vless/vless.go:17-18); a third string is not a
@@ -8631,8 +8997,20 @@ options:;
                 return 2;
             }
             flow = val;
-        }
-        else if (strcmp(opt, "-u") == 0)
+        } else if (strcmp(opt, "-e") == 0) {
+            if (packet_encoding != XRAY_UDP) {
+                fprintf(stderr, "-e must be specified only once\n");
+                return LC_EXIT_CONFIG;
+            }
+            if (strcmp(val, "plain") == 0)
+                packet_encoding = PLAIN_UDP;
+            else if (strcmp(val, "xudp") == 0)
+                packet_encoding = SING_BOX_XUDP;
+            else {
+                fprintf(stderr, "-e expects plain or xudp\n");
+                return LC_EXIT_CONFIG;
+            }
+        } else if (strcmp(opt, "-u") == 0)
             udp_spec = val;
         /* `testpre`, the reference's per-account pool size — see the `spare` block. Unset, it is
          * the reference's zero, and the pool does not exist.
@@ -8935,6 +9313,13 @@ options:;
      * peer that completed the handshake would have been accepted". A line in a log is not a
      * decision. `-p -` is the decision, and it is spelled the way this program already spells "the
      * node runs no obfuscation". */
+    if (hy.on && hy.sni[0] == '@') {
+        if (hy.have_pin || hy.pin_waived) {
+            fprintf(stderr, "Hysteria TLS identity file conflicts with -p\n");
+            return LC_EXIT_CONFIG;
+        }
+        hy.have_pin = 1;
+    }
     if (hy.on && !hy.have_pin && !hy.pin_waived) {
         fprintf(stderr,
                 "-p is required on the hysteria2 plane: without the node's certificate digest a\n"
@@ -8946,6 +9331,20 @@ options:;
                 "Pass `-p -` to run without it deliberately.\n");
         return LC_EXIT_CONFIG;
     }
+    if (packet_encoding == PLAIN_UDP && lc_vless_flow(flow) == 1) {
+        fprintf(stderr, "-e plain requires VLESS without Vision\n");
+        return LC_EXIT_CONFIG;
+    }
+    if (xhttp_path != NULL && (lc_vless_flow(flow) != 0 || udp_spec != NULL ||
+                               packet_encoding != XRAY_UDP || spare.want != 0u)) {
+        fprintf(stderr, "XHTTP stream-one requires TCP without Vision, UDP options or preconnect\n");
+        return LC_EXIT_CONFIG;
+    }
+    if (xhttp_path != NULL && !lc_xhttp_host_supported(sni)) {
+        fprintf(stderr, "XHTTP SNI exceeds the DNS name size limit\n");
+        return LC_EXIT_CONFIG;
+    }
+    const int udp_by_destination = hy.on || packet_encoding != XRAY_UDP;
 
     /* ⚠️ THE WORKERS ARE FORKED HERE, AND WHICH LISTENER EXISTS BEFORE THE FORK IS THE POINT.
      *
@@ -9417,7 +9816,7 @@ options:;
                     continue;
                 }
 
-                session *s = udp_session_for(&from, from_len, want_host, want_port);
+                session *s = udp_session_for(&from, from_len, want_host, want_port, udp_by_destination);
                 if (s != NULL) {
                     s->idle_deadline = lc_now_ms() + UDP_IDLE_MS;
                     udp_seen(s); /* getConnection finding it */
@@ -9498,8 +9897,10 @@ options:;
                  * (vendor/Xray-core/proxy/vless/outbound/outbound.go:303), cone being the default
                  * (vendor/Xray-core/core/xray.go:195-196). ⚠️ UNTIL 2026-09-27 always xudp, so a
                  * client without Vision sent DNS and QUIC in a frame the reference does not use. */
-                s->plain_udp = !hy.on && lc_vless_flow(flow) != 1 &&
-                               (want_port == 53u || want_port == 443u);
+                s->plain_udp = packet_encoding == PLAIN_UDP ||
+                               (packet_encoding == XRAY_UDP && !hy.on && lc_vless_flow(flow) != 1 &&
+                                (want_port == 53u || want_port == 443u));
+                s->sing_box_xudp = packet_encoding == SING_BOX_XUDP;
                 /* Not transparent: `originalDest` is not valid, so `b.UDP` stays nil
                  * (vendor/Xray-core/app/proxyman/inbound/worker.go:314-323). ⚠️ UNTIL 2026-09-27 the
                  * configured-destination mode framed its datagrams as the transparent one does, with a
@@ -9522,11 +9923,7 @@ options:;
                  * it unused, and this structure is already the largest per-connection allocation
                  * this program makes. */
                 s->pend_q = calloc(1, sizeof *s->pend_q);
-                /* One slot on the Hysteria2 plane, where a session IS a pair — see
-                 * udp_session_for — and four to start with on REALITY, where one session
-                 * carries every address the client talks to, doubling as it talks to more (see
-                 * struct udp_dest). */
-                s->dest_cap = hy.on ? 1u : 4u;
+                s->dest_cap = udp_by_destination ? 1u : 4u;
                 s->dests = calloc(s->dest_cap, sizeof *s->dests);
                 if (s->dests == NULL || s->pend_q == NULL) {
                     session_close(loop, s);
@@ -9723,12 +10120,16 @@ options:;
                          (s->is_udp ? udp_pump(s) : stream_pump(s)) != 0)
                     dead = 1;
 
+                if (!dead && s->xhttp != NULL &&
+                    (xhttp_drain(s) != 0 || (s->rx_len > 0u && records_ready(s) != 0)))
+                    dead = 1;
+
                 /* AND THE RECORD THAT WAS WAITING FOR EXACTLY THIS ROOM. Since the node's side is
                  * read a bufferful at a time, a read can leave whole records in hand that there was
                  * nowhere to put; the client draining is what makes somewhere, and nothing else
                  * would come back for them — the node may have nothing more to send, so no read
                  * event is owed. See records_ready. */
-                if (!dead && lan_side && s->hy_h == 0 && s->st == ST_OPEN && !s->direct_in &&
+                if (!dead && s->xhttp == NULL && lan_side && s->hy_h == 0 && s->st == ST_OPEN && !s->direct_in &&
                     s->rx_len > 0u && records_ready(s) != 0)
                     dead = 1;
             }
@@ -9743,6 +10144,9 @@ options:;
              * client leaving without any, which ends the session. See request_write. */
             if (!dead && lan_side && (evs[i].events & LC_EV_READ) && s->request_due) {
                 if (request_read(s) != 0)
+                    dead = 1;
+            } else if (!dead && lan_side && (evs[i].events & LC_EV_READ) && s->xhttp != NULL) {
+                if (xhttp_lan_read(s) != 0)
                     dead = 1;
             } else if (!dead && lan_side && (evs[i].events & LC_EV_READ) && s->hy_h == 0 &&
                        rv_current(s) > 1u) {
@@ -9879,7 +10283,7 @@ options:;
                      * while the uplink goes on.
                      * With the request waiting on the client this was a node that had closed on a
                      * session still holding its LAN side open for an answer that could never come. */
-                    if (!s->vless_header_seen)
+                    if (!s->vless_header_seen || (s->xhttp != NULL && !s->xhttp->h2.ended))
                         dead = 1;
                     else
                         s->up_eof = 1;
@@ -9907,15 +10311,20 @@ options:;
              * The Hysteria2 plane ends a stream in hy_pump, the moment either side does; nothing here
              * applies to it. */
             if (!dead && s->hy_h == 0) {
-                if (s->lan_eof && !s->req_done && q_pending(&s->to_up) == 0 && s->up_n == 0u) {
+                int upload_ended = s->xhttp != NULL ? s->xhttp->h2.upload_ended : s->lan_eof;
+                int response_ended = s->xhttp != NULL ? s->xhttp->h2.ended && s->xhttp->event.consumed == 0u
+                                                      : s->up_eof;
+                if (upload_ended && !s->req_done && q_pending(&s->to_up) == 0 && s->up_n == 0u) {
                     s->req_done = 1;
                     act_set(s, DOWNLINK_ONLY_MS);
                 }
-                if (s->up_eof && !s->resp_done &&
+                if (response_ended && !s->resp_done &&
                     (s->is_udp || (q_pending(&s->to_lan) == 0 && s->in_pipe == 0 &&
                                    (!s->direct_in || s->rx_len == 0u)))) {
                     s->resp_done = 1;
                     act_set(s, UPLINK_ONLY_MS);
+                    if (s->xhttp != NULL && shutdown(s->lan_fd, SHUT_WR) != 0)
+                        dead = 1;
                 }
             }
 

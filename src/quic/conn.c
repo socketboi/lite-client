@@ -1171,8 +1171,10 @@ int lc_qconn_open(lc_qconn *c, const char *host, uint16_t port, const char *sni,
     unsigned gecko_min = c->gecko.min_packet, gecko_max = c->gecko.max_packet;
     /* And the parrot, for the same reason again: it decides the first packet. */
     int plain = c->plain;
+    const char *bind_device = c->bind_device;
 
     memset(c, 0, sizeof *c);
+    c->bind_device = bind_device;
     /* THE DESCRIPTORS ARE INVALIDATED FIRST, before anything below can return early.
      *
      * memset leaves them zero, and zero is standard input — a perfectly good descriptor that this
@@ -1901,6 +1903,18 @@ static int open_socket(lc_qconn *c, int family, int first_socket)
     int fd = socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0)
         return -1;
+    if (c->bind_device != NULL) {
+#ifdef SO_BINDTODEVICE
+        if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, c->bind_device,
+                       (socklen_t)(strlen(c->bind_device) + 1)) != 0) {
+            close(fd);
+            return -1;
+        }
+#else
+        close(fd);
+        return -1;
+#endif
+    }
     struct sockaddr_storage any;
     memset(&any, 0, sizeof any);
     any.ss_family = (sa_family_t)family;
@@ -2376,7 +2390,7 @@ int lc_qconn_step(lc_qconn *c, int timeout_ms)
         if (errno == EINTR)
             return 1;
         say(c, "poll failed: %s", strerror(errno));
-        return -1;
+        return own_failure(c);
     }
     /* Only consume wakes after a successful wait. Draining an empty pipe sets
      * errno=EAGAIN and must not replace EINTR or the original wait failure. */
@@ -2458,7 +2472,7 @@ int lc_qconn_step(lc_qconn *c, int timeout_ms)
                  * reported after everything read before it was processed, as it always was. */
                 say(c, "cannot receive: %s", strerror(read_err));
                 c->silent = 1;
-                return -1;
+                return own_failure(c);
             }
         }
     }

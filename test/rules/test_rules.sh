@@ -60,6 +60,7 @@ eval "$(extract lc_is_ip6)"
 eval "$(extract lc_clients_ok)"
 eval "$(extract lc_node_addrs)"
 eval "$(extract lc_rules_up)"
+eval "$(extract lc_legacy_rules_down)"
 
 FWMARK=0x1000000
 RT_TABLE=104
@@ -114,7 +115,7 @@ lc_rules_down() { DOWN_CALLED=$((DOWN_CALLED + 1)); }
 IP_CMDS=""
 # shellcheck disable=SC2317
 ip() { IP_CMDS="$IP_CMDS
-$*"; }
+$*"; case "$*" in *'rule del fwmark 0x40404 '*) return 1;; esac; }
 
 # Renders with one set of inputs and leaves the result in RULES / rc / NFT_CALLED / DOWN_CALLED.
 #
@@ -122,15 +123,12 @@ $*"; }
 # function takes them, which is `port clients node udp` — not the same one. Passing them as globals
 # instead, which is what this did first, silently gave lc_rules_up four unset parameters.
 #
-# ⚠️ DOWN_CALLED IS NEVER ZERO. lc_rules_up opens by calling lc_rules_down unconditionally — "down
-# first, always", so that starting behaves the same whether or not a previous start left anything.
-# So a refusal shows as TWO calls, and `-ge 1` would have been an assertion that passes on every
-# path including the ones it was written to catch.
+# A refused candidate must never tear down the active policy.
 render() {
     _node=$1; _clients=$2; _port=$3; _udp=$4
     DOWN_CALLED=0; IP_CMDS=""
     : > "$NFT_OUT"; : > "$NFT_CNT"
-    lc_rules_up "$_port" "$_clients" "$_node" "$_udp"
+    lc_rules_up "$_port" "$_clients" "$_node" "$_udp" "${5:-0}"
     rc=$?
     RULES=$(cat "$NFT_OUT")
     NFT_CALLED=$(wc -l < "$NFT_CNT" | tr -d " ")
@@ -150,6 +148,7 @@ render 203.0.113.7 "192.168.1.10 192.168.1.0/24" 12345 ""
     || bad "the ruleset reached nft $NFT_CALLED times; a partial state can exist"
 
 has "add table inet lite_client" && ok "the table is created" || bad "no table"
+has "delete table inet lite_client" && ok "the table is replaced in the same transaction" || bad "no atomic replacement"
 has "type filter hook prerouting priority mangle; policy accept;" \
     && ok "the chain hooks prerouting at mangle priority" || bad "the chain hook or priority changed"
 has "meta l4proto tcp socket transparent 1 meta mark set meta mark | $FWMARK counter accept" \
@@ -167,7 +166,7 @@ else
     bad "the node exemption is at line ${_node_at:-none} and the first client rule at ${_first_client:-none}"
 fi
 
-has "ip saddr 192.168.1.10 tcp dport { 80, 443 } tproxy ip to :12345 counter accept" \
+has "ip saddr 192.168.1.10 tcp dport { 80, 443 } tproxy ip to :12345 meta mark set meta mark | $FWMARK counter accept" \
     && ok "a listed client has 80 and 443 diverted to the tunnel's port" \
     || bad "the tcp intercept rule does not render as expected"
 has "ip saddr 192.168.1.0/24 tcp dport { 80, 443 }" \
@@ -191,7 +190,7 @@ printf '%s\n' "$RULES" | grep -q "udp" \
 printf '%s\n' "$IP_CMDS" | grep -qF "rule add fwmark $FWMARK/$FWMARK lookup $RT_TABLE priority 102" \
     && ok "the routing rule looks up the same mark and table the nft rules set" \
     || bad "the ip rule does not match the mark or table used in the ruleset"
-printf '%s\n' "$IP_CMDS" | grep -qF "route add local default dev lo table $RT_TABLE" \
+printf '%s\n' "$IP_CMDS" | grep -qF "route replace local default dev lo table $RT_TABLE" \
     && ok "and that table has the local default route the marked packets need" \
     || bad "the local default route for the tproxy table is missing"
 
@@ -201,8 +200,22 @@ render 203.0.113.7 "192.168.1.10" 12345 12346
 has "meta l4proto udp socket transparent 1" \
     && bad "generic UDP diversion captures unselected packets in send-only reply sockets" \
     || ok "UDP follows selection instead of being diverted into send-only reply sockets"
-has "ip saddr 192.168.1.10 udp dport 443 tproxy ip to :12346 counter accept" \
+has "ip saddr 192.168.1.10 udp dport 443 tproxy ip to :12346 meta mark set meta mark | $FWMARK counter accept" \
     && ok "UDP interception is QUIC's 443 and that port only" || bad "the udp intercept rule changed"
+
+render 203.0.113.7 "192.168.1.10 198.51.100.0/24" 12345 "" 1
+[ "$rc" -eq 0 ] && [ "$NFT_CALLED" -eq 1 ] \
+    && has "insert rule inet lite_client prerouting ip saddr 192.168.1.10 udp dport 443 counter drop" \
+    && has "insert rule inet lite_client prerouting ip saddr 198.51.100.0/24 udp dport 443 counter drop" \
+    && has "ip saddr 192.168.1.10 tcp dport { 80, 443 } counter drop" \
+    && ok "XHTTP drops QUIC for every selected IPv4 client ahead of the node exemption" \
+    || bad "XHTTP did not install the scoped QUIC guard and TCP interception together"
+printf '%s\n' "$RULES" | grep -q "udp.*tproxy" \
+    && bad "XHTTP diverted UDP to a listener" || ok "XHTTP does not divert UDP to a listener"
+
+render 203.0.113.7 "192.168.1.10" 12345 12346 1
+[ "$rc" -ne 0 ] && [ "$NFT_CALLED" -eq 0 ] \
+    && ok "a QUIC guard cannot coexist with a UDP listener" || bad "contradictory XHTTP rules were accepted"
 
 # ---------------------------------------------------------------- an IPv6 node
 render 2001:db8::1 "192.168.1.10" 12345 ""
@@ -235,12 +248,12 @@ render nothing.example.com "192.168.1.10" 12345 ""
 # the bug this replaced applied rules one at a time and failed partway, which is the state that
 # leaves a LAN host with its traffic diverted into nothing.
 render "odd.example.com" "192.168.1.10" 12345 ""
-[ "$rc" -ne 0 ] && [ "$NFT_CALLED" -eq 0 ] && [ "$DOWN_CALLED" -ge 2 ] \
+[ "$rc" -ne 0 ] && [ "$NFT_CALLED" -eq 0 ] && [ "$DOWN_CALLED" -eq 0 ] \
     && ok "a name answered with something that is not an address is refused before any rule" \
     || bad "a name answered with a non-address: rc=$rc nft=$NFT_CALLED down=$DOWN_CALLED"
 
 render 203.0.113.7 "2001:db8::5" 12345 ""
-[ "$rc" -ne 0 ] && [ "$NFT_CALLED" -eq 0 ] && [ "$DOWN_CALLED" -ge 2 ] \
+[ "$rc" -ne 0 ] && [ "$NFT_CALLED" -eq 0 ] && [ "$DOWN_CALLED" -eq 0 ] \
     && ok "an IPv6 client is refused rather than silently left unintercepted" \
     || bad "an IPv6 client: rc=$rc nft=$NFT_CALLED down=$DOWN_CALLED"
 
@@ -271,9 +284,7 @@ printf '%s\n' "$RULES" | grep -q "saddr" \
 #     one mark, where the documented health check could never pass again;
 #   - the bound, so that a kernel which somehow always succeeds cannot spin here forever.
 #
-# The real function replaces the stub only now, after every assertion about lc_rules_up has been
-# made — it is lc_rules_up's own first call, and a real one there would have deleted the routing
-# rules those tests were reading.
+# Exercise actual explicit teardown with kernel commands stubbed.
 eval "$(extract lc_rules_down)"
 
 IP_V4_OK=0

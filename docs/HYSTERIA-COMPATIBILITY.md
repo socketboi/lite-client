@@ -1,4 +1,28 @@
-# Hysteria2 interoperability — 6 November 2026
+# Hysteria2 interoperability
+
+## Hysteria 2.14.0 server
+
+The node image uses Hysteria `app/v2.14.0` (`c2b181e`). Its server ACL
+accepts the existing inline policy. Hysteria's
+`core/internal/protocol/proxy.go::ParseUDPMessageReuseAddr` reuses an equal
+address, and `core/client/udp.go::udpConn.Send` reuses a message allocation.
+The authentication, TCP request and UDP datagram formats used by the C client
+are the same. LiteClient's `src/quic/hy.c::lc_hy_udp_parse` already uses
+caller-owned address storage and reads the payload directly from the datagram.
+
+The node image's compatibility gate uses the built LiteClient artifact and
+the upstream Hysteria 2.10.0 client. The LiteClient check includes a burst of
+distinct small and fragmented UDP messages to the same destination, with
+byte-for-byte echo checks. It also checks TCP, TLS pinning, authentication,
+restart recovery and certificate rotation.
+
+LiteClient's client wire reference remains 2.13.0. The fork at `2895f039`
+used by Hysteria 2.14.0 changes packet-number skipping
+(`internal/ackhandler/packet_number_generator.go::packetNumberGenerator.Pop`)
+and congestion pacing (`internal/congestion/pacer.go::pacer.Budget`). A
+server interoperability test does not qualify those client-side wire changes.
+
+## Client reference qualification — 6 November 2026
 
 The client reference is Hysteria `app/v2.13.0`, commit
 `ca8fbd874fd6ca82413948de6dc5924405e103e1`, and its apernet/quic-go dependency

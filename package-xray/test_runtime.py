@@ -68,6 +68,30 @@ class XrayRuntimeTest(unittest.TestCase):
         valid.write_text("{]")
         self.assertNotEqual(self.check(valid).returncode, 0)
 
+    def test_disappearing_selected_directory_does_not_load_a_default_config(self):
+        selected = self.directory / "selected"
+        selected.mkdir()
+        (selected / "missing [profile].json").write_text('{"outbounds":[{"protocol":"freedom"}]}')
+        self.config("config.json", {"outbounds": [{"protocol": "freedom"}]})
+        wrapper = self.directory / "core-during-update"
+        wrapper.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = version ]; then mv "$FIXTURE_PROFILE" "$FIXTURE_PROFILE.previous"; fi\n'
+            'exec "$XRAY_TEST_CORE" "$@"\n'
+        )
+        wrapper.chmod(0o700)
+        result = subprocess.run(
+            ["sh", LAUNCHER, "--core", wrapper, "check", "--confdir", selected],
+            cwd=self.directory,
+            env={**os.environ, "FIXTURE_PROFILE": str(selected)},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("missing [profile].json", result.stdout + result.stderr)
+        self.assertNotIn("Using default config", result.stdout + result.stderr)
+
     def test_all_inbound_protocols_load_with_their_upstream_settings(self):
         settings = {
             "tunnel": {"address": LOCAL, "port": 80},
@@ -105,6 +129,17 @@ class XrayRuntimeTest(unittest.TestCase):
                 path = self.config("inbound.json", {"inbounds": [inbound], "outbounds": [{"protocol": "freedom"}]})
                 result = self.check(path)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_explicit_directory_resolves_relative_routing_scripts(self):
+        (self.directory / 'route.lua').write_text('function HandleRoute(ctx) return "direct" end\n')
+        self.config('config.json', {'routing': {'script': 'route.lua'},
+                                    'outbounds': [{'tag': 'direct', 'protocol': 'freedom'}]})
+        other = self.directory / 'unrelated'
+        other.mkdir()
+        (other / 'broken.json').write_text('{]')
+        env = {**os.environ, 'XRAY_LOCATION_CONFDIR': str(other), 'xray.location.confdir': str(other)}
+        result = self.check('--confdir', self.directory, env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_service_preflight_leaves_a_running_service_untouched_on_error(self):
         wrapper = self.directory / "launcher"

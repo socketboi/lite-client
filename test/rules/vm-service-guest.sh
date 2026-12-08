@@ -58,7 +58,10 @@ emit() {
     printf '\n'
 }
 probe() { need ip netns exec lan /opt/bundle/peer "$1" /opt/bundle "$2" >> /tmp/client.jsonl; }
-credentials() { sha256sum /etc/config/lite-client /etc/lite-client/uuid /etc/lite-client/auth /etc/lite-client/obfs; }
+credentials() {
+    sha256sum /etc/config/lite-client /etc/lite-client/uuid /etc/lite-client/auth \
+        /etc/lite-client/obfs /etc/lite-client/sni /etc/lite-client/hysteria-tls
+}
 start_node() {
     /opt/bundle/xray run -c /opt/bundle/server.json > /tmp/xray.log 2>&1 &
     node_pid=$!
@@ -100,9 +103,10 @@ reference_pid=$!
 wait_listener 29900
 need /opt/bundle/peer reference /opt/bundle reference-control >> /tmp/client.jsonl
 probe blocked before-service
+full_package=$(cat /opt/bundle/full-package-name) || fail 'missing full package name'
 
 if [ -e /opt/restore.tgz ]; then
-    need apk --no-network --no-cache --force-non-repository add --allow-untrusted /opt/bundle/lite-client-hysteria-0.1.0-r2.apk
+    need apk --no-network --no-cache --force-non-repository add --allow-untrusted "/opt/bundle/$full_package"
     need sysupgrade -r /opt/restore.tgz
     need /etc/init.d/lite-client start
     capture restored
@@ -113,7 +117,10 @@ else
     need cp /opt/bundle/uuid /etc/lite-client/uuid
     printf 'fixture-auth\n' > /etc/lite-client/auth
     printf 'fixture-obfs\n' > /etc/lite-client/obfs
-    need chmod 600 /etc/config/lite-client /etc/lite-client/uuid /etc/lite-client/auth /etc/lite-client/obfs
+    printf 'vm.test\n' > /etc/lite-client/sni
+    printf 'vm.test %064d\n' 0 > /etc/lite-client/hysteria-tls
+    need chmod 600 /etc/config/lite-client /etc/lite-client/uuid /etc/lite-client/auth \
+        /etc/lite-client/obfs /etc/lite-client/sni /etc/lite-client/hysteria-tls
     need /etc/init.d/lite-client start
     capture old-running
     probe probe old-running
@@ -135,7 +142,7 @@ else
     capture four-respawn
     probe probe four-respawn
     credentials > /tmp/credentials-before
-    need apk --no-network --no-cache --force-non-repository add --allow-untrusted /opt/bundle/lite-client-hysteria-0.1.0-r2.apk
+    need apk --no-network --no-cache --force-non-repository add --allow-untrusted "/opt/bundle/$full_package"
     capture upgraded
     credentials > /tmp/credentials-after
     need cmp /tmp/credentials-before /tmp/credentials-after

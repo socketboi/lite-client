@@ -7,6 +7,7 @@
 #include "h2/frame.h"
 #include "h2/hpack.h"
 #include "h2/xhttp.h"
+#include "quic/pad.h"
 
 #include <nghttp2/nghttp2.h>
 
@@ -14,6 +15,16 @@
 #include <string.h>
 
 static int failures;
+static int maximum_padding;
+
+int __real_lc_pad_draw(uint32_t min, uint32_t max, uint32_t *out);
+int __wrap_lc_pad_draw(uint32_t min, uint32_t max, uint32_t *out)
+{
+    if (!maximum_padding)
+        return __real_lc_pad_draw(min, max, out);
+    *out = max - 1u;
+    return 0;
+}
 
 static void ok(int cond, const char *what)
 {
@@ -28,6 +39,17 @@ int main(void)
 
     lc_xhttp x;
     uint8_t  out[LC_XHTTP_OPEN_MAX];
+    char host[254], path[126];
+    memset(host, 'a', sizeof host - 1u);
+    host[63] = host[127] = host[191] = '.';
+    host[253] = '\0';
+    memset(path, 'b', sizeof path - 1u);
+    path[0] = '/';
+    path[125] = '\0';
+    maximum_padding = 1;
+    ok(lc_xhttp_open(&x, host, path, out, sizeof out) > 0,
+       "maximum DNS name, path and padding fit the opening frames");
+    maximum_padding = 0;
     long     n = lc_xhttp_open(&x, "www.avito.ru", "/x", out, sizeof out);
     ok(n > 0, "the opening burst builds");
     if (n <= 0)
@@ -115,6 +137,7 @@ int main(void)
         }
     }
 
+    lc_hpack_dec_free(&d);
     ok(seen_authority, ":authority is the REALITY server name");
     ok(seen_method, ":method is POST");
     ok(seen_path, ":path gained the trailing slash the configuration does not mention");
@@ -203,10 +226,9 @@ int main(void)
     stream[sn + 4] = 0x80u; /* INITIAL_WINDOW_SIZE = 32768 */
     sn += 6u;
 
-    sn += lc_h2_put_header(stream + sn, sizeof stream - sn, 4u, LC_H2_HEADERS,
+    sn += lc_h2_put_header(stream + sn, sizeof stream - sn, 1u, LC_H2_HEADERS,
                            LC_H2_END_HEADERS, 1u);
-    memset(stream + sn, 0, 4u);
-    sn += 4u;
+    stream[sn++] = 0x88u; /* HPACK static :status 200 */
 
     const char *payload = "the inner connection's own bytes";
     size_t      plen = strlen(payload);
@@ -218,7 +240,7 @@ int main(void)
     stream[sn] = 0; stream[sn + 1] = 0; stream[sn + 2] = 0x10u; stream[sn + 3] = 0;
     sn += 4u;
 
-    int overrun = 0, truncated_body = 0, cuts = 0;
+    int overrun = 0, truncated_body = 0, cuts = 0, stop_error = 0;
     for (size_t cut = 0; cut <= sn; cut++) {
         lc_xhttp z;
         lc_xhttp_open(&z, "h", "/p", out, sizeof out);
@@ -227,6 +249,8 @@ int main(void)
         for (;;) {
             lc_xhttp_event e;
             int            r = lc_xhttp_read(&z, stream + pos, cut - pos, &e);
+            if (r < 0)
+                stop_error = 1;
             if (r <= 0)
                 break;
             if (e.consumed > cut - pos) {
@@ -239,12 +263,89 @@ int main(void)
                 truncated_body = 1;
             pos += e.consumed;
         }
+        if (cut == sn)
+            ok(pos == sn && z.got_response, "the complete valid response is consumed");
+        lc_xhttp_free(&z);
         cuts++;
     }
 
     ok(cuts == (int)sn + 1, "every prefix of a server's answer is fed to the reader");
     ok(!overrun, "and none of them is read past the bytes that arrived");
     ok(!truncated_body, "nor is a half-arrived frame handed over as a whole one");
+    ok(!stop_error, "valid partial frames are never protocol errors");
+
+    printf("\nresponse control, validation and half-close\n");
+    lc_xhttp z;
+    uint8_t frame[64];
+    lc_xhttp_open(&z, "h", "/p", out, sizeof out);
+    lc_h2_put_header(frame, sizeof frame, 1u, LC_H2_DATA, 0, 1u);
+    frame[LC_H2_HEADER] = 'x';
+    ok(lc_xhttp_read(&z, frame, LC_H2_HEADER + 1u, &ev) < 0,
+       "DATA before the server preface or response is refused");
+    ok(lc_xhttp_read(&z, settings, sizeof settings, &ev) == 1,
+       "server preface opens frame exchange");
+    ok(lc_xhttp_read(&z, frame, LC_H2_HEADER + 1u, &ev) < 0,
+       "DATA before final response headers is refused");
+
+    lc_h2_put_header(frame, sizeof frame, 1u, LC_H2_HEADERS, LC_H2_END_HEADERS, 1u);
+    frame[LC_H2_HEADER] = 0x8du; /* HPACK static :status 404 */
+    ok(lc_xhttp_read(&z, frame, LC_H2_HEADER + 1u, &ev) < 0 && z.status == 404,
+       "a non-200 response is a failure, even if its body resembles a tunnel");
+    lc_xhttp_free(&z);
+
+    lc_xhttp_open(&z, "h", "/p", out, sizeof out);
+    ok(lc_xhttp_read(&z, settings, sizeof settings, &ev) == 1, "server preface before split headers");
+    lc_h2_put_header(frame, sizeof frame, 2u, LC_H2_HEADERS, 0, 1u);
+    /* A literal with indexed name :status. Split its value across the block. */
+    frame[LC_H2_HEADER] = 0x08u;
+    frame[LC_H2_HEADER + 1u] = 3u;
+    ok(lc_xhttp_read(&z, frame, LC_H2_HEADER + 2u, &ev) == 1 && !z.got_response,
+       "a partial header block does not open the tunnel");
+    lc_h2_put_header(frame, sizeof frame, 3u, 0x09u, LC_H2_END_HEADERS, 3u);
+    memcpy(frame + LC_H2_HEADER, "200", 3u);
+    ok(lc_xhttp_read(&z, frame, LC_H2_HEADER + 3u, &ev) < 0,
+       "continuation must belong to the open stream");
+    lc_h2_put_header(frame, sizeof frame, 3u, 0x09u, LC_H2_END_HEADERS, 1u);
+    ok(lc_xhttp_read(&z, frame, LC_H2_HEADER + 3u, &ev) == 1 && z.got_response,
+       "a fragmented status opens the tunnel after END_HEADERS");
+
+    lc_h2_put_header(frame, sizeof frame, 8u, LC_H2_GOAWAY, 0, 0);
+    memset(frame + LC_H2_HEADER, 0, 8u);
+    frame[LC_H2_HEADER + 3u] = 1u;
+    ok(lc_xhttp_read(&z, frame, LC_H2_HEADER + 8u, &ev) == 1 && !z.ended,
+       "graceful GOAWAY permits this stream to finish");
+    frame[LC_H2_HEADER + 3u] = 0;
+    ok(lc_xhttp_read(&z, frame, LC_H2_HEADER + 8u, &ev) < 0,
+       "GOAWAY rejects a stream outside the peer's last accepted ID");
+
+    uint8_t data_frame[LC_H2_HEADER + LC_H2_MAX_FRAME];
+    lc_h2_put_header(data_frame, sizeof data_frame, LC_H2_MAX_FRAME, LC_H2_DATA, 0, 1u);
+    int window_ok = 1;
+    for (uint32_t i = 0; i < LC_XHTTP_STREAM_WINDOW / LC_H2_MAX_FRAME; i++) {
+        if (lc_xhttp_read(&z, data_frame, sizeof data_frame, &ev) != 1)
+            window_ok = 0;
+    }
+    ok(window_ok && lc_xhttp_read(&z, data_frame, sizeof data_frame, &ev) < 0,
+       "peer cannot send past the advertised receive window");
+    ok(lc_xhttp_credit(&z, LC_XHTTP_STREAM_WINDOW, frame, LC_H2_HEADER + 4u) == 0 && z.recv_stream == 0,
+       "short output buffers never grant only half the credit");
+    ok(lc_xhttp_credit(&z, 0, frame, sizeof frame) == 2u * (LC_H2_HEADER + 4u) &&
+           z.recv_stream == LC_XHTTP_STREAM_WINDOW,
+       "retry emits both WINDOW_UPDATE frames and restores receive credit");
+
+    z.send_conn = 0;
+    ok(lc_xhttp_end_upload(&z, frame, sizeof frame) == LC_H2_HEADER &&
+           frame[4] == LC_H2_END_STREAM && lc_xhttp_end_upload(&z, frame, sizeof frame) == 0 &&
+           lc_xhttp_data(&z, 1u, dh, sizeof dh, &carried) == 0,
+       "upload ends exactly once even when the send window is empty");
+    lc_h2_put_header(frame, sizeof frame, 4u, LC_H2_DATA, LC_H2_PADDED | LC_H2_END_STREAM, 1u);
+    memcpy(frame + LC_H2_HEADER, "\x02x\x00\x00", 4u);
+    ok(lc_xhttp_read(&z, frame, LC_H2_HEADER + 4u, &ev) == 1 && z.ended &&
+           ev.flow_bytes == 4u && ev.body_len == 1u && ev.body[0] == 'x',
+       "response continues after upload closes and padding is charged to flow control");
+    ok(lc_xhttp_read(&z, frame, LC_H2_HEADER + 4u, &ev) < 0,
+       "DATA after END_STREAM is a protocol failure");
+    lc_xhttp_free(&z);
 
     printf("\nthe order of the ordinary headers\n");
 
@@ -302,6 +403,7 @@ int main(void)
                 snprintf(seq + have, sizeof seq - have, "%.120s,", dd.name);
             }
         }
+        lc_hpack_dec_free(&dd);
         if (n_pseudo != 4)
             pseudo_first_always = 0;
 

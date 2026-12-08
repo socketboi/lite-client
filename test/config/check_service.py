@@ -51,10 +51,13 @@ lc_wait_ready() { echo readiness >> "$TEST_ROOT/events"; return 0; }
 ip() {
     printf 'ip %s\n' "$*" >> "$TEST_ROOT/events"
     case "$*" in
-    'rule add '*) echo 1 > "$TEST_ROOT/rule";;
-    '-4 rule del '*) [ -f "$TEST_ROOT/rule" ] || return 1; rm -f "$TEST_ROOT/rule";;
+    '-4 rule show '*) if [ -f "$TEST_ROOT/rule" ]; then cat "$TEST_ROOT/rule"; fi;;
+    '-4 rule add '*) echo 1 > "$TEST_ROOT/rule";;
+    '-4 rule del fwmark 0x1000000/0x1000000 '*) [ -f "$TEST_ROOT/rule" ] || return 1; rm -f "$TEST_ROOT/rule";;
+    '-4 rule del '*) return 1;;
     '-6 rule del '*) return 1;;
-    'route add '*) [ "$TEST_ROUTE_FAIL" = 0 ] || return 1; echo 1 > "$TEST_ROOT/route";;
+    '-4 route replace '*) [ "$TEST_ROUTE_FAIL" = 0 ] || return 1; echo 1 > "$TEST_ROOT/route";;
+    '-4 route del '*) rm -f "$TEST_ROOT/route";;
     '-4 route flush '*) rm -f "$TEST_ROOT/route";;
     '-6 route flush '*) :;;
     *) return 2;;
@@ -113,15 +116,18 @@ def main():
     def clean(root):
         assert all(not (root/name).exists() for name in ('rule','route','nft'))
 
+    def protected(root):
+        assert all((root/name).exists() for name in ('rule','route','nft'))
+
     root=case('start-stop')
     events=action(root,'start')
     assert f'env LC_EVENT_DIR={root}/native-events LC_SOURCE_VERSION=fixture-version LC_PLANE=reality LC_CLIENT_ID=17' in events
-    assert events.index('prepare-instance')<events.index('nft -f -')<events.index('publish-service')
+    assert events.index('nft -f -')<events.index('prepare-instance')<events.index('publish-service')
     assert events.index('publish-service')<events.index('readiness')
     assert 'reload-trigger lite-client' in events
     assert 'interface-trigger interface.*.up wan /etc/init.d/lite-client restart' in events
     assert (root/'registered').read_text().strip()=='1'
-    assert all((root/name).exists() for name in ('rule','route','nft'))
+    protected(root)
     events=action(root,'stop'); clean(root)
     assert events.index('nft delete table inet lite_client',events.index('publish-service'))<events.index('kill-service')
     action(root,'stop'); clean(root)
@@ -130,22 +136,34 @@ def main():
     for command in ('start','reload','restart'):
         for label,enabled,clients in (('disabled','0','192.0.2.7'),('invalid','1','192.0.2.999')):
             root=case(command+'-'+label); action(root,'start')
-            events=action(root,command,enabled,clients,expected=1 if label=='invalid' else 0); clean(root)
+            events=action(root,command,enabled,clients,expected=1 if label=='invalid' else 0)
             assert (root/'registered').read_text().strip()=='0'
             assert events.count('prepare-instance')==1 and events.count('tune')==1
             if command!='start': assert events.index('kill-service')<len(events)-1
-            receipts.append(command+' '+label+' removes old interception and instance')
+            if label=='invalid':
+                protected(root)
+                assert 'nft delete table inet lite_client' not in events
+                receipts.append(command+' rejects invalid config and keeps existing interception')
+            else:
+                clean(root)
+                receipts.append(command+' disabled removes interception and instance')
 
     for failure in ('nft','route'):
         root=case(failure+'-failure')
         events=action(root,'start',nft='1' if failure=='nft' else '0',route='1' if failure=='route' else '0',expected=1)
         clean(root)
-        # rc.common publishes prepared instances even when start_service returns nonzero.
-        assert (root/'registered').read_text().strip()=='1'
+        assert (root/'registered').read_text().strip()=='0'
         assert 'unexpected-pgrep' not in events
         assert 'the tunnel itself is running' not in (root/'log').read_text()
         action(root,'stop'); clean(root)
         receipts.append(failure+' failure rolls back rules without claiming process liveness')
+
+        root=case(failure+'-reload-failure'); action(root,'start')
+        events=action(root,'reload',nft='1' if failure=='nft' else '0',route='1' if failure=='route' else '0',expected=1)
+        protected(root)
+        assert (root/'registered').read_text().strip()=='0'
+        assert 'nft delete table inet lite_client' not in events
+        receipts.append(failure+' failure during reload preserves existing interception')
 
     report=dict(validated=True,cases=receipts,scope=__doc__.strip())
     (output/'analysis.json').write_text(json.dumps(report,indent=2)+'\n')

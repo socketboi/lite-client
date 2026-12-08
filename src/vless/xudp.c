@@ -164,7 +164,7 @@ static int read_addr(const uint8_t *in, const uint8_t *end, char *host, size_t h
     return 0;
 }
 
-static int wrap(int first, int addressed, const char *host, uint16_t port,
+static int wrap(int first, int with_address, int with_global_id, const char *host, uint16_t port,
                 const uint8_t global_id[8], const uint8_t *payload, size_t len, uint8_t *out,
                 size_t out_cap, size_t *out_len)
 {
@@ -205,7 +205,7 @@ static int wrap(int first, int addressed, const char *host, uint16_t port,
         i += used;
         /* Eight bytes naming the client, on the New frame only — see the header for what the node
          * does with them and why zeros are legal but inert. */
-        if (addressed) {
+        if (with_global_id) {
             if (out_cap < i + LC_XUDP_GLOBAL_ID)
                 return -1;
             if (global_id != NULL)
@@ -217,7 +217,7 @@ static int wrap(int first, int addressed, const char *host, uint16_t port,
     } else {
         out[i++] = LC_XUDP_STATUS_KEEP;
         out[i++] = 0x01u;
-        if (addressed) {
+        if (with_address) {
             out[i++] = 0x02u; /* network, because the address follows */
             size_t used = 0;
             if (write_addr(host, port, out + i, out_cap - i, &used) != 0)
@@ -248,7 +248,7 @@ int lc_xudp_wrap(int first, const char *host, uint16_t port, const uint8_t globa
                  const uint8_t *payload, size_t len,
                  uint8_t *out, size_t out_cap, size_t *out_len)
 {
-    return wrap(first, 1, host, port, global_id, payload, len, out, out_cap, out_len);
+    return wrap(first, 1, 1, host, port, global_id, payload, len, out, out_cap, out_len);
 }
 
 int lc_xudp_wrap_unaddressed(int first, const char *host, uint16_t port, const uint8_t *payload,
@@ -257,7 +257,14 @@ int lc_xudp_wrap_unaddressed(int first, const char *host, uint16_t port, const u
     /* `if b.UDP != nil` guards the global id on New and the network and address on Keep
      * (vendor/Xray-core/common/xudp/xudp.go:105-119): a datagram without an address of its own
      * gets neither. */
-    return wrap(first, 0, host, port, NULL, payload, len, out, out_cap, out_len);
+    return wrap(first, 0, 0, host, port, NULL, payload, len, out, out_cap, out_len);
+}
+
+int lc_xudp_wrap_sing_box(int first, const char *host, uint16_t port, const uint8_t *payload,
+                          size_t len, uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    /* sing-vmess a0c58542bd9d xudp.go, XUDPConn.WritePacket: both frames carry the destination. */
+    return wrap(first, 1, 0, host, port, NULL, payload, len, out, out_cap, out_len);
 }
 
 int lc_xudp_next(const uint8_t *buf, size_t len,

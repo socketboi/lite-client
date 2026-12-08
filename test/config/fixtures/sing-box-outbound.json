@@ -1,0 +1,16 @@
+{
+  "outbounds": [
+    {
+      "type": "hysteria2",
+      "tag": "Example Hysteria",
+      "server": "hy.example",
+      "server_port": 443,
+      "password": "fixture+user:fixture:pass",
+      "tls": {
+        "enabled": true,
+        "server_name": "hy.example",
+        "certificate_sha256": ["ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8="]
+      }
+    }
+  ]
+}

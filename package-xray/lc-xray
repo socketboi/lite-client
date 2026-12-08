@@ -5,6 +5,7 @@ umask 077
 XRAY_VERSION=26.11.9
 XRAY_COMMIT=676eaf6
 core=/usr/libexec/lite-client-xray/xray
+directory=
 newline='
 '
 
@@ -50,14 +51,9 @@ if [ "${1:-}" = --confdir ]; then
 		fail 'The configuration directory is unavailable.'
 	paths=$(config_paths "$directory") || exit "$?"
 	[ -n "$paths" ] || fail 'The configuration directory has no JSON or JSONC files.'
-	paths=$(printf '%s\n' "$paths" | LC_ALL=C sort)
 	shift 2
-	while [ -n "$paths" ]; do
-		set -- "$@" "${paths%%"$newline"*}"
-		case "$paths" in *"$newline"*) paths=${paths#*"$newline"} ;; *) paths= ;; esac
-	done
 fi
-[ "$#" -gt 0 ] || fail 'Choose at least one local Xray JSON file.'
+[ "$#" -gt 0 ] || [ -n "$directory" ] || fail 'Choose at least one local Xray JSON file.'
 
 count=$#
 while [ "$count" -gt 0 ]; do
@@ -81,8 +77,24 @@ case "${version%%"$newline"*}" in
 	*) fail "Expected official Xray Core $XRAY_VERSION ($XRAY_COMMIT)." ;;
 esac
 
+if [ -n "$directory" ]; then
+	# Xray's directory loader can fall through to its default config if the
+	# directory changes. Pass the exact, byte-sorted file list instead.
+	paths=$(printf '%s\n' "$paths" | LC_ALL=C sort) || exit "$?"
+	while IFS= read -r file; do
+		set -- "$@" -config "$file"
+	done <<EOF
+$paths
+EOF
+fi
+
 if [ "$action" = check ]; then
 	set -- -test "$@"
 fi
-# Files are explicit. Ignore Xray's implicit configuration-directory environment.
-exec env -u XRAY_LOCATION_CONFDIR -u xray.location.confdir "$core" run -format json "$@" </dev/null
+# Keep relative resources anchored in the profile without enabling Xray's
+# implicit directory loader.
+unset XRAY_LOCATION_CONFDIR
+if [ -n "$directory" ]; then
+	exec env -u xray.location.confdir -u xray.location.config "XRAY_LOCATION_CONFIG=$directory" "$core" run -format json "$@" </dev/null
+fi
+exec env -u xray.location.confdir "$core" run -format json "$@" </dev/null

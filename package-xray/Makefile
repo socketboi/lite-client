@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=lite-client-xray
 PKG_VERSION:=$(shell sed -n 's/^XRAY_VERSION=//p' $(CURDIR)/lc-xray)
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=MPL-2.0
 PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=socketboi

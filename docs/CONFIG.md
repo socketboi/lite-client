@@ -53,7 +53,8 @@ with a default, `''` means the default.
 | `plane` | `reality` | `reality` or `hysteria`. The REALITY-only package refuses `hysteria`. |
 | `node` | (required) | The server, as an IPv4 or IPv6 address or a host name. |
 | `port` | `443` | The server's port. On the Hysteria2 plane it may be a range, `20000-50000`, for port hopping. |
-| `sni` | (required) | The server name the handshake claims. REALITY: one of the server's `serverNames`. Hysteria2: the name in the server's certificate. |
+| `sni` | (required unless `sni_file` is set) | The server name the handshake claims. REALITY: one of the server's `serverNames`. Hysteria2: the name in the server's certificate. |
+| `sni_file` | (unset) | REALITY only: an absolute path to a private, owner-owned regular file containing one SNI. Mutually exclusive with `sni`. Each new TLS dial reads a snapshot; existing sessions keep their original name. |
 | `listen_port` | `19099` | Where the transparent TCP listener waits. Nothing connects to it directly; the firewall rules send traffic to it. |
 | `udp_port` | `19100` in the shipped profile | A second listener for UDP, plus interception of UDP 443 (QUIC). Removing or emptying this option disables UDP interception; QUIC then goes directly. Must differ from `listen_port`. |
 | `workers` | (unset) | How many copies of the tunnel share the listeners: `1` to `8`, or `auto` for one per CPU. Unset leaves it to the client: one per CPU on REALITY, one on Hysteria2. On the Hysteria2 plane only `1` is accepted. |
@@ -61,6 +62,15 @@ with a default, `''` means the default.
 
 `workers` splits connections between cores. A single download stays in one worker and is exactly as
 fast as it would be with one. A household with many connections at once is what gains.
+
+For SNI updates without a service restart, provision a mode-0600 file, clear the
+literal `sni` option and configure `sni_file` once. The CLI spelling is `@FILE`
+in the REALITY SNI argument. After activation, replace that file atomically
+with a complete, validated name accepted by the server. Do not run `restart`
+or rewrite UCI for each update. The file is deliberately absent from procd's
+restart-watch list. A missing, invalid, overlong, symlinked or overly readable
+file fails new dials closed; it does not select the old name or another donor.
+The file is preserved across package updates and sysupgrade.
 
 Multiple REALITY workers require a shared spider path cache. If it cannot be
 initialized, `lc-tunnel` logs `cannot initialize shared spider paths` and exits
@@ -85,6 +95,7 @@ parent-death signal. Signal setup errors stop startup with status 1 and a diagno
 | `short_id` | (empty) | One of the server's `shortIds`, in hex, up to 16 characters and an even number of them. Empty is valid when the server lists `""`. |
 | `uuid_file` | `/etc/lite-client/uuid` | File whose first line is the VLESS user id. |
 | `flow` | `xtls-rprx-vision` | `xtls-rprx-vision`, `xtls-rprx-vision-udp443` (Vision with Xray's `allowUDP443`), or `none` for plain VLESS without Vision. Anything else is refused. |
+| `packet_encoding` | (unset) | `plain` for standard VLESS UDP with `flow 'none'`, or `xudp` for sing-box XUDP. Both use a session per UDP destination. `xudp` carries UDP/443 with Vision. When unset, the existing Xray UDP policy applies. |
 
 Without Vision a second TLS runs inside the tunnel, and the record sizes give it away. Use `none`
 only when the server's user has no flow. Note that `flow ''` gives the default, Vision; write `none`
@@ -247,9 +258,113 @@ obfs file and add the sizes the server uses:
 	option gecko       '512-1200'
 ```
 
+## Prepare profiles offline
+
+From a LiteClient source checkout on a POSIX host, pass saved share links on
+standard input and use a trusted local build for preflight:
+
+```sh
+python3 tools/profile_import.py --binary ./build/lc-tunnel --output ./prepared < links.txt
+```
+
+Pass `--format base64` for a locally saved standard base64 subscription. Omit
+`--output` to validate only. The tool takes one URI per line and validates every
+entry before writing a new directory. Each profile in `profile.json` names its
+plane, endpoint options and separate credential files. The directory is private,
+and the manifest appears after all checks and credential writes succeed.
+The bundle is an intermediate format for offline preparation. Installation,
+selection of an active connection and firewall policy still use OpenWrt UCI.
+
+The share link importer accepts raw TCP VLESS/REALITY with explicit Firefox fingerprint,
+and Hysteria 2 with an explicit SHA-256 certificate pin and `insecure=1` (the
+reference's pin-only mode). Hysteria 2 accepts plain UDP or Salamander and a
+single port or a single port range. Profiles that require CA validation,
+additional transports or unrecognised parameters are rejected. It accepts local
+input only. Encrypted Happ containers are outside this importer.
+
+To prepare a native outbound from a saved Xray JSON object or an array of profiles:
+
+```sh
+python3 tools/profile_import.py --format xray-json --binary ./build/lc-tunnel \
+    --output ./prepared < xray.json
+```
+
+Each profile must have exactly one VLESS outbound using REALITY over raw TCP
+or the supported XHTTP path described below.
+Both Xray's `settings.vnext` and its flat endpoint settings are accepted.
+REALITY needs an explicit Firefox fingerprint and exactly one of
+`publicKey` or `password`. VLESS needs `encryption: "none"`. Local inbounds,
+DNS, routing, observers, additional outbounds and unknown settings make the
+whole input fail validation. The JSON format does not extract an arbitrary
+outbound from a larger profile. The result uses the same bundle schema and
+native check as share link imports.
+
+For a saved sing-box JSON object or an array of independent sing-box profiles:
+
+```sh
+python3 tools/profile_import.py --format sing-box-json --binary ./build/lc-tunnel \
+    --output ./prepared < sing-box.json
+```
+
+Each profile must have exactly one outbound:
+
+- VLESS TCP/REALITY with an explicit Firefox fingerprint. Omitted or null
+  `packet_encoding` selects XUDP as in sing-box. An empty string selects
+  standard VLESS UDP and requires no Vision flow. The bundle records the
+  selected mode as `packet_encoding: "xudp"` or `"plain"`.
+- Hysteria 2 with a single port, explicit TLS server name and one base64
+  `tls.certificate_sha256` pin, as a string or single-item list. The pin
+  hashes the whole DER leaf certificate and requires sing-box 1.15. Plain
+  UDP and Salamander are supported. The pin remains mandatory even with
+  `insecure: true`.
+
+The sing-box importer rejects `packetaddr`, custom transports, public-key pins,
+CA settings, port hopping and profile-wide policy.
+
+## XHTTP stream-one
+
+Use `--xhttp-path /PATH` with a REALITY endpoint configured for XHTTP
+`stream-one` over HTTP/2. This mode carries VLESS TCP without Vision. The
+HTTP authority is the SNI used for that connection. The path can contain
+ASCII letters, digits, `/`, `.`, `_`, `-` and `~`, up to 125 bytes. The
+SNI can be up to 253 bytes.
+
+```sh
+lc-tunnel TABLE.fpt NODE PORT SNI PUBLIC_KEY SHORT_ID @UUID_FILE 19000 \
+    --xhttp-path /PATH -t TARGET:PORT
+```
+
+Import TCP endpoint profiles from `xray-json` using `network: "xhttp"` and
+`xhttpSettings` with a path and `mode: "stream-one"`. An omitted mode or
+`"auto"` selects `stream-one` under REALITY. An omitted HTTP host uses
+`serverName`. An explicit host must match it. Custom headers, download settings,
+query strings, explicit multiplexing and Vision are refused. The prepared
+profile retains `xhttp_path` and passes it through `--check-config`.
+
+To run as a standalone OpenWrt service, supply the existing `reality` settings
+and set these UCI options:
+
+```text
+option flow 'none'
+option xhttp_path '/PATH'
+option udp_port ''
+option clients '192.0.2.7'
+```
+
+The service intercepts IPv4 TCP ports 80 and 443 for the listed clients. It
+drops IPv4 UDP/443 for the same clients while its rules are installed. IPv6
+and other ports follow the rest of the router's policy. The standalone service
+requires an explicit client list for XHTTP. Restarting or rejecting an update
+keeps the rules in place. Selected connections are dropped if the transparent
+listener is unavailable. An explicit stop or disable removes these rules.
+
+Before handing the LiteClient profile to an external router manager, disable
+the standalone service and remove its `xhttp_path` option. The standalone
+service owns its own interception rules while XHTTP is enabled.
+
 ## Mapping a share link by hand
 
-There is no importer. Take the fields from the link like this.
+Use these fields when configuring UCI manually.
 
 **`vless://`**, as in
 `vless://UUID@HOST:PORT?type=tcp&security=reality&sni=SNI&pbk=KEY&sid=SID&fp=firefox&flow=xtls-rprx-vision#name`:
@@ -264,7 +379,7 @@ There is no importer. Take the fields from the link like this.
 | `sid` | `short_id` |
 | `flow` | `flow` (absent: `none`) |
 | `security` | must be `reality` |
-| `type` | must be `tcp` or `raw`; XHTTP is not supported by the tunnel |
+| `type` | `tcp` or `raw` for this share-link mapping. See [XHTTP stream-one](#xhttp-stream-one) for Xray JSON and UCI. |
 | `fp` | no option: the client always sends the Firefox hello |
 | `spx` | no option |
 

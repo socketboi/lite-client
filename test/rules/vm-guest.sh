@@ -69,6 +69,18 @@ capture tcp-udp
 need lc_rules_up 19099 '192.0.2.7 198.51.100.0/24' 203.0.113.7 19098
 capture repeat
 
+need lc_rules_up 19099 '192.0.2.7 198.51.100.0/24' 203.0.113.7 '' 1
+capture xhttp
+need lc_rules_up 19099 '192.0.2.7 198.51.100.0/24' 203.0.113.7 '' 1
+capture xhttp-repeat
+
+FAULT_NFT=1
+if lc_rules_up 19101 '192.0.2.7' 203.0.113.8 ''; then
+    fail 'injected replacement of the XHTTP policy unexpectedly succeeded'
+fi
+capture xhttp-rejected
+FAULT_NFT=0
+
 need lc_rules_up 19099 '' 2001:db8::7 19098
 capture external
 need lc_rules_down
